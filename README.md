@@ -104,11 +104,11 @@ and takes them over only after they are closed.
 
 | Session | Watch | Adopt | Resume | Message while running | Checked with the real Claude Code 2.1.354 |
 |---|---|---|---|---|---|
-| Started by cc-bridge | yes | not needed | yes | no, queued for the next run | full cycle, also through Codex |
+| Started by cc-bridge | yes | not needed | yes | no, queued for the next run | full cycle, also through Codex; resume after a cancel |
 | Terminal, open | yes | after closing it | after adoption | no | not yet |
 | Claude Desktop, open | yes | after closing it | after adoption | no | watching only |
 | Background (`claude --bg`) | yes | after `claude stop <id>` | after adoption | no | not yet |
-| Saved, closed | yes | yes | yes | not applicable | not yet |
+| Saved, closed (tested with `claude -p`) | yes | yes | yes | not applicable | refused while it ran, then adopted and resumed with its context |
 | Cloud | no local list | no | no | not by cc-bridge; Claude Code has `claude -p --cloud <id>` | no |
 
 An open session gives `handoff_required` with the steps to close it. cc-bridge never closes it for you.
