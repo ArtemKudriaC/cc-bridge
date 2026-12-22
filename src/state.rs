@@ -144,14 +144,23 @@ impl Store {
         let mut found = vec![];
         for entry in fs::read_dir(self.root.join("sends"))? {
             let entry = entry?;
-            let record = match fs::read(entry.path().join("send.json")) {
-                Ok(bytes) => serde_json::from_slice::<Sent>(&bytes),
-                Err(_) => continue,
+            let path = entry.path().join("send.json");
+            // Skipping a broken record could send its message a second time.
+            let broken = |why: String| {
+                let message = format!("{} cannot be read: {why}", path.display());
+                Error::new("corrupt_state", message)
             };
-            match record {
-                Ok(sent) if entry.file_name() == *sent.send_id => found.push(sent),
-                _ => eprintln!("cc-bridge: skipping message {}", entry.path().display()),
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                // A crash before the record was complete, and so before anything was sent.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(broken(e.to_string())),
+            };
+            let sent: Sent = serde_json::from_slice(&bytes).map_err(|e| broken(e.to_string()))?;
+            if entry.file_name() != *sent.send_id {
+                return Err(broken("it belongs to another message".into()));
             }
+            found.push(sent);
         }
         found.sort_by_key(|s| std::cmp::Reverse(s.created_at));
         Ok(found)

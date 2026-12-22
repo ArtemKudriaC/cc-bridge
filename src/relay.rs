@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -57,7 +57,8 @@ pub enum State {
     /// The target waits for its user to approve the message.
     Held,
     Refused,
-    /// A hook in the target session dropped a prompt after the message arrived, most likely ours.
+    /// A hook in the target session dropped a prompt after the message arrived: probably ours, but
+    /// perhaps one of the user.
     Blocked,
     /// Certainly not sent.
     NotSent,
@@ -75,6 +76,8 @@ impl State {
 struct Report {
     msg_id: Option<String>,
     error: Option<String>,
+    /// The tool itself said that the message did not go out.
+    rejected: bool,
     held: bool,
     refused: bool,
     cost_usd: Option<f64>,
@@ -94,9 +97,11 @@ fn report(stream: &str) -> Report {
                 let result = &event["tool_use_result"];
                 if result["success"] == true {
                     r.msg_id = r.msg_id.or(result["msg_id"].as_str().map(str::to_owned));
-                } else if r.error.is_none() {
+                } else {
+                    r.rejected |= result["success"] == false;
                     let text = result["message"].as_str().or(result.as_str());
-                    r.error = Some(truncate(text.unwrap_or("SendMessage failed"), 500).0);
+                    let text = truncate(text.unwrap_or("SendMessage failed"), 500).0;
+                    r.error.get_or_insert(text);
                 }
             }
             Some("result") => r.cost_usd = event["total_cost_usd"].as_f64().or(r.cost_usd),
@@ -245,17 +250,17 @@ impl Sent {
             (_, Report { refused: true, .. }) => State::Refused,
             (_, Report { held: true, .. }) => State::Held,
             (Trace { blocked_by: Some(_), .. }, Report { msg_id: Some(_), .. }) => State::Blocked,
-            (_, Report { msg_id: Some(_), .. }) => State::Queued,
+            (_, Report { msg_id: Some(_), .. }) if released => State::Queued,
             _ if running => State::Sending,
-            (_, Report { error: Some(_), .. }) => State::NotSent,
-            _ if released => State::Uncertain,
+            // Once the hook let the message go, only the tool's own refusal proves the opposite.
+            _ if released && !r.rejected => State::Uncertain,
             _ => State::NotSent,
         };
         let reason = match state {
             State::Held => Some("the session holds messages from other sessions for its user's approval; Claude Desktop cannot ask, so there it expires".to_owned()),
             State::Refused => Some("the session does not accept messages from other sessions".to_owned()),
             State::Blocked => Some(format!(
-                "a prompt hook in that session ({}) dropped the message before Claude read it",
+                "a prompt hook in that session ({}) dropped a prompt, probably this message",
                 t.blocked_by.as_deref().unwrap_or_default()
             )),
             State::NotSent => Some(r.error.clone().unwrap_or_else(|| {
@@ -282,13 +287,14 @@ impl Sent {
     }
 
     /// Starts the relay. The record must be on disk already.
-    pub fn launch(&self, config: &Config, store: &Store) -> Result<()> {
+    pub fn launch(&self, store: &Store) -> Result<()> {
         let dir = self.dir(store)?;
         let input = json!({"to": self.target_name, "message": self.text()});
         state::write_atomic(&dir.join("input.json"), &serde_json::to_vec(&input)?)?;
         let exe = std::env::current_exe()?;
+        // Only exit code 2 makes Claude Code block the tool if the hook itself fails.
         let guard = format!(
-            "{} __relay-guard {}",
+            "{} __relay-guard {} || exit 2",
             quote(&exe.to_string_lossy()),
             quote(&dir.to_string_lossy())
         );
@@ -296,17 +302,17 @@ impl Sent {
         let hook = |command: &str| json!([{"matcher": "SendMessage", "hooks": [{"type": "command", "command": command}]}]);
         let settings =
             json!({"hooks": {"PreToolUse": hook(&guard), "PostToolUse": hook("/bin/sleep 2")}});
-        let mut command = relay(config, "SendMessage", &dir);
-        command.arg("--settings").arg(settings.to_string()).args([
-            "--",
-            "Call SendMessage once with to=\"target\" and message=\"placeholder\". A hook fills in the \
-             real values. Do not call it again, whatever happens. Then reply DONE.",
-        ]);
+        state::write_atomic(&dir.join("settings.json"), settings.to_string().as_bytes())?;
+        let mut command = Command::new(exe);
+        command.arg("__relay").arg(&dir).current_dir(&dir).process_group(0);
         let log = state::private_file(&dir.join("relay.jsonl"))?;
         // Held by the relay for its whole life, because it is its stdout.
         log.try_lock().map_err(|e| Error::new("locked", format!("relay log: {e}")))?;
         let errors = state::private_file(&dir.join("relay.err"))?;
-        reap(spawn(command.stdout(log).stderr(errors))?);
+        let started = command.stdin(Stdio::null()).stdout(log).stderr(errors).spawn();
+        let mut child = started
+            .map_err(|e| Error::new("spawn_failed", format!("cannot start the relay: {e}")))?;
+        std::thread::spawn(move || child.wait());
         Ok(())
     }
 
@@ -343,14 +349,6 @@ fn relay(config: &Config, tool: &str, dir: &Path) -> Command {
     command
 }
 
-fn spawn(command: &mut Command) -> Result<Child> {
-    command
-        .stdin(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| Error::new("spawn_failed", format!("cannot start the relay: {e}")))
-}
-
 /// The relay does not load the user's settings, so a rule of theirs is looked up here.
 pub fn check_allowed(config: &Config) -> Result<()> {
     let settings = fs::read(config.claude_dir.join("settings.json")).unwrap_or_default();
@@ -364,19 +362,29 @@ pub fn check_allowed(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Collects the relay in the background and ends it if it hangs.
-fn reap(mut child: Child) {
-    std::thread::spawn(move || {
-        let started = Instant::now();
-        while let Ok(None) = child.try_wait() {
-            if started.elapsed() > RELAY_LIMIT {
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+/// The relay's own process: runs Claude and ends it if it hangs, also when the program that asked
+/// for the message is long gone. Claude inherits stdout, and with it the lock on the log.
+pub fn supervise(config: &Config, dir: &Path) -> Result<()> {
+    let mut command = relay(config, "SendMessage", dir);
+    command.arg("--settings").arg(dir.join("settings.json")).args([
+        "--",
+        "Call SendMessage once with to=\"cc-bridge-placeholder\" and message=\"placeholder\". A hook \
+         fills in the real values. Do not call it again, whatever happens. Then reply DONE.",
+    ]);
+    let mut child = command
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| Error::new("spawn_failed", format!("cannot start Claude: {e}")))?;
+    let started = Instant::now();
+    while child.try_wait()?.is_none() {
+        if started.elapsed() > RELAY_LIMIT {
+            child.kill()?;
+            child.wait()?;
+            return Err(Error::new("timeout", "the relay did not finish in time"));
         }
-    });
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 /// The hook inside the relay: replaces whatever the model asked for with the stored message, once.

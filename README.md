@@ -130,8 +130,8 @@ resumed or forked, and its transcript is only read.
 | `delivered` | It is part of the session's conversation; no answer yet |
 | `completed` | The session ended that turn. `response` is its answer, `acknowledged` whether it names this message |
 | `held` | The session wants its user's approval first. Claude Desktop cannot ask, so there the message expires |
-| `refused` | The session accepts no such messages, or one of its prompt hooks dropped it; see `reason` |
-| `timed_out` | Unknown. It may have been sent, so cc-bridge never sends it again |
+| `refused` | The session accepts no messages from other sessions |
+| `timed_out` | Unknown, see `reason`. It may have been sent, so cc-bridge never sends it again |
 | `unsupported` | Nothing was sent; see `reason` |
 
 - An idle session answers at once. A busy one reads the message between two steps of its work.
@@ -139,7 +139,8 @@ resumed or forked, and its transcript is only read.
   from you, and may decline or ignore it. Every message asks it to say so; read `response`.
 - Repeating a call with the same `idempotency_key` waits further and never sends twice. The default wait is
   45 s, because Codex gives up on a tool call after 60 s.
-- Claude Code delivers by session name. If two open sessions share one, nothing is sent: rename one.
+- Claude Code delivers by session name. If two open sessions on this computer share one, nothing is sent:
+  rename one. A session of the same name on another computer is only noticed by `verify_reachable`.
 - `verify_reachable` in `discover_sessions` asks Claude Code which sessions can be reached at this moment.
 - The relay does not load your user settings. A `deny` or `ask` rule for `SendMessage` in them still stops
   cc-bridge, and managed policy always applies.
@@ -211,7 +212,7 @@ Set them for the server and for your shell alike, or the two will see different 
 | Claude reports refused tools | See `permission_denials` and pass them in `allowed_tools` |
 | Every session is `external_unknown` | cc-bridge runs in a sandbox that hides processes, see `cc-bridge doctor` |
 | `ambiguous_session` | Two open sessions have the same name: rename one in its title |
-| A message is `refused` by a hook | A `UserPromptSubmit` hook in that session failed; it would drop your own prompt too |
+| A prompt hook dropped a message | A `UserPromptSubmit` hook in that session failed; it can drop your own prompts too |
 | `job_busy` | A run is in progress: wait or `cancel_task` |
 | `dirty_worktree`, `unmerged_commits` | Commit or merge the work, or pass `force` to drop it |
 | Claude says you are not signed in | Run `claude` once in a terminal. If you use an API key, add it to the server's `env` |

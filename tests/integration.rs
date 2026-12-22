@@ -1042,7 +1042,8 @@ fn every_outcome_of_a_message_is_told_apart() {
         ("unread", "queued", 0),
         ("held", "held", 0),
         ("vanish", "timed_out", 0),
-        ("blocked by a hook", "refused", 0),
+        ("denied", "timed_out", 0),
+        ("blocked by a hook", "timed_out", 0),
         ("refused", "refused", 1),
         ("fail", "unsupported", 1),
     ] {
@@ -1073,6 +1074,59 @@ fn simultaneous_calls_send_one_message() {
     let answers: Vec<_> = (0..4).map(|_| Server::unpack(&s.read()).unwrap()).collect();
     assert!(answers.iter().all(|a| a["send_id"] == answers[0]["send_id"]), "{answers:?}");
     assert_eq!(w.relayed().len(), 1);
+}
+
+#[test]
+fn a_queued_message_is_not_also_sent_live() {
+    let w = World::new();
+    w.open_sessions(&[("one", "Task")]);
+    let mut s = w.server();
+    let call = |mode: &str| {
+        json!({"name": "send_to_session", "arguments": {"session_id": "one", "message": "hello",
+            "delivery_mode": mode, "idempotency_key": "same"}})
+    };
+    for _ in 0..3 {
+        s.send("tools/call", call("after_handoff"));
+        s.send("tools/call", call("immediate"));
+    }
+    let answers: Vec<_> = (0..6).map(|_| Server::unpack(&s.read()).unwrap()).collect();
+    let queued = s.call("list_tasks", json!({}))["total"].as_u64().unwrap();
+    assert_eq!(queued + w.relayed().len() as u64, 1, "one way only: {answers:?}");
+}
+
+#[test]
+fn a_broken_record_stops_sending() {
+    let w = World::new();
+    w.open_sessions(&[("one", "Task")]);
+    let mut s = w.server();
+    let args = json!({"session_id": "one", "message": "hello", "idempotency_key": "k"});
+    let sent = s.call("send_to_session", args.clone());
+    let record = w.path("state/sends").join(str_of(&sent, "send_id")).join("send.json");
+    fs::write(record, "{").unwrap();
+    assert_eq!(s.error("send_to_session", args), "corrupt_state");
+    assert_eq!(w.relayed().len(), 1);
+    let status = s.call("get_session_status", json!({"session_id": "one"}));
+    assert!(status["messages_problem"].is_string());
+}
+
+#[test]
+fn a_failing_hook_blocks_the_tool() {
+    let w = World::new();
+    w.open_sessions(&[("one", "Task")]);
+    let mut s = w.server();
+    let sent = s.call("send_to_session", json!({"session_id": "one", "message": "hello"}));
+    let dir = w.path("state/sends").join(str_of(&sent, "send_id"));
+    let settings: Value =
+        serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
+    let hook = str_of(&settings["hooks"]["PreToolUse"][0]["hooks"][0], "command").to_owned();
+    let run =
+        |hook: &str| Command::new("sh").args(["-c", hook]).stdin(Stdio::null()).output().unwrap();
+    let again = String::from_utf8(run(&hook).stdout).unwrap();
+    assert!(again.contains("deny"), "{again}");
+    // The binary is gone: Claude Code blocks the tool on exit code 2 only.
+    let gone = hook.replacen(env!("CARGO_BIN_EXE_cc-bridge"), "/gone", 1);
+    assert_ne!(gone, hook);
+    assert_eq!(run(&gone).status.code(), Some(2));
 }
 
 #[test]

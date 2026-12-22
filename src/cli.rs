@@ -28,6 +28,8 @@ enum Command {
     Serve,
     #[command(name = "__worker", hide = true)]
     Worker { job_id: String, run_id: String },
+    #[command(name = "__relay", hide = true)]
+    Relay { dir: PathBuf },
     #[command(name = "__relay-guard", hide = true)]
     RelayGuard { dir: PathBuf },
     /// Start a task in the background
@@ -160,9 +162,14 @@ pub fn run() -> Result<Option<Value>> {
     if let Command::Worker { job_id, run_id } = &command {
         return worker::run(&config, job_id, run_id).map(|()| None);
     }
+    if let Command::Relay { dir } = &command {
+        return relay::supervise(&config, dir).map(|()| None);
+    }
     let service = Service::new(config)?;
     let value = match command {
-        Command::Worker { .. } | Command::RelayGuard { .. } => return Ok(None),
+        Command::Worker { .. } | Command::Relay { .. } | Command::RelayGuard { .. } => {
+            return Ok(None);
+        }
         Command::Serve => return mcp::serve(service).map(|()| None),
         Command::Dispatch {
             repo_path,

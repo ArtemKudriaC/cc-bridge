@@ -1070,8 +1070,13 @@ impl Service {
         let o = sessions::observe(&self.config, &snapshot, &req.session_id, until)?;
         let mut value = self.describe(&o, job.as_ref(), &snapshot);
         let mut messages = vec![];
-        for sent in self.store.sent_to(&req.session_id)?.iter().take(5) {
-            messages.push(live_receipt(sent.look(&self.store)?));
+        match self.store.sent_to(&req.session_id) {
+            Ok(sent) => {
+                for sent in sent.iter().take(5) {
+                    messages.push(live_receipt(sent.look(&self.store)?));
+                }
+            }
+            Err(e) => value["messages_problem"] = json!(e.message),
         }
         if !messages.is_empty() {
             value["messages"] = json!(messages);
@@ -1178,9 +1183,11 @@ impl Service {
             }));
         }
         state::check_id("session_id", &req.session_id)?;
-        if let Some(answer) = self.send_live(&req)? {
-            return Ok(answer);
-        }
+        // Kept until the message is in the queue, so that a parallel call cannot send it live.
+        let _sends = match self.send_live(&req)? {
+            Route::Answered(answer) => return Ok(answer),
+            Route::Queue(guard) => guard,
+        };
         let _index = self.store.lock_index()?;
         let existing = self.job_for_session(&req.session_id)?;
         if let Some(job) = &existing {
@@ -1262,8 +1269,8 @@ impl Service {
         Ok(receipt(&job, message, observation.as_ref()))
     }
 
-    /// Delivers to a session that is open elsewhere. `None` leaves the message to the queue of a job.
-    fn send_live(&self, req: &Send) -> Result<Option<Value>> {
+    /// Delivers to a session that is open elsewhere.
+    fn send_live(&self, req: &Send) -> Result<Route> {
         let timeout = Duration::from_secs(req.timeout_seconds.clamp(1, 600));
         let later = req.delivery_mode == DeliveryMode::AfterHandoff;
         let guard = self.store.lock_sends()?;
@@ -1292,7 +1299,9 @@ impl Service {
             };
             if !again {
                 drop(guard);
-                return known.wait(&self.store, timeout).map(|seen| Some(live_receipt(seen)));
+                return known
+                    .wait(&self.store, timeout)
+                    .map(|seen| Route::Answered(live_receipt(seen)));
             }
         }
         let job = self.job_for_session(&req.session_id)?;
@@ -1301,18 +1310,18 @@ impl Service {
             req.idempotency_key.is_some() && keys.any(|k| *k == req.idempotency_key)
         };
         if later || job.as_ref().is_some_and(waiting) {
-            return Ok(None);
+            return Ok(Route::Queue(guard));
         }
         if job.is_some_and(|j| self.refresh(&j.job_id).is_ok_and(|j| j.status.is_active())) {
-            return Ok(None);
+            return Ok(Route::Queue(guard));
         }
         let snapshot = Snapshot::take(&self.config);
         let Some(live) = snapshot.find(&req.session_id).filter(|s| s.is_live()) else {
-            return Ok(None);
+            return Ok(Route::Queue(guard));
         };
         let target_name = match relay::address(live, &snapshot.sessions) {
             Ok(name) => name.to_owned(),
-            Err(e) if e.code == "unreachable" => return Ok(None),
+            Err(e) if e.code == "unreachable" => return Ok(Route::Queue(guard)),
             Err(e) => return Err(e),
         };
         let Some(transcript) = sessions::find_transcript(&self.config, &req.session_id)? else {
@@ -1331,9 +1340,9 @@ impl Service {
             transcript,
         };
         self.store.save_sent(&sent)?;
-        sent.launch(&self.config, &self.store)?;
+        sent.launch(&self.store)?;
         drop(guard);
-        sent.wait(&self.store, timeout).map(|seen| Some(live_receipt(seen)))
+        sent.wait(&self.store, timeout).map(|seen| Route::Answered(live_receipt(seen)))
     }
 
     // ---- diagnosis ----
@@ -1398,6 +1407,12 @@ fn session_directory(o: &Observation, repo: &Path, wanted: Option<&Path>) -> Res
     Ok(dir)
 }
 
+enum Route {
+    Answered(Value),
+    /// The message is a matter for the queue of a job; the lock on sending goes with it.
+    Queue(File),
+}
+
 /// `status` says only what was observed. `timed_out` means that nothing is known.
 fn live_receipt((state, mut details): (State, Value)) -> Value {
     let (status, next_step) = match state {
@@ -1413,7 +1428,10 @@ fn live_receipt((state, mut details): (State, Value)) -> Value {
         State::Completed => ("completed", None),
         State::Held => ("held", Some("ask the user to allow the message in that session")),
         State::Refused => ("refused", None),
-        State::Blocked => ("refused", Some("to try once more, send it with a new idempotency_key")),
+        State::Blocked => (
+            "timed_out",
+            Some("look at get_session_status later; if it never arrives, let the user decide"),
+        ),
     };
     details["status"] = json!(status);
     details["next_step"] = json!(next_step);

@@ -22,6 +22,10 @@ def deliver(to, body):
     marker = body.split("]")[0] + "]"
     if text.startswith("vanish"):
         os._exit(1)
+    if text.startswith("denied"):
+        # Dies after the message went out, with only the refusal of the second call on record.
+        result("Error: already sent once")
+        os._exit(1)
     if text.startswith("fail"):
         return result({"success": False, "message": "No agent named that is reachable"})
     result({"success": True, "message": "in that session's inbox", "msg_id": "msg-1"})
@@ -60,9 +64,9 @@ if option("--tools") == "ListAgents":
 else:
     if os.path.exists(os.environ["FAKE_AGENTS"] + ".broken"):
         sys.exit("not logged in")
-    hook = json.loads(option("--settings"))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    hook = json.load(open(option("--settings")))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     for _ in range(2):
-        call = {"to": "target", "message": "placeholder"}
+        call = {"to": "cc-bridge-placeholder", "message": "placeholder"}
         out = subprocess.run(hook, shell=True, input=json.dumps({"tool_input": call}),
                              capture_output=True, text=True, check=True).stdout
         answer = json.loads(out)["hookSpecificOutput"]
