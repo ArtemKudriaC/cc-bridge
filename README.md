@@ -77,7 +77,8 @@ If you still use it, `~/.gemini/settings.json`:
 
 Copy [templates/ORCHESTRATOR.md](templates/ORCHESTRATOR.md) into the project's `AGENTS.md` (Codex,
 Antigravity) or `GEMINI.md` (Gemini CLI). It makes the model plan, delegate and review instead of editing
-code itself. For the way from an iPhone see [docs/chief.md](docs/chief.md).
+code itself. For the way from an iPhone, the short way without a
+nested Codex run, and measured times see [docs/chief.md](docs/chief.md).
 
 ## Tools
 
@@ -126,6 +127,7 @@ resumed or forked, and its transcript is only read.
 
 | `status` | What was observed |
 |---|---|
+| `accepted` | The message is on record and on its way. Only with a wait of 0, or if the wait was too short |
 | `queued` | It is in the session's inbox and has not been read |
 | `delivered` | It is part of the session's conversation; no answer yet |
 | `completed` | The session ended that turn. `response` is its answer, `acknowledged` whether it names this message |
