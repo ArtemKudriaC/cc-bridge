@@ -88,7 +88,9 @@ impl World {
     /// What really went out, as recipient and text.
     fn relayed(&self) -> Vec<Value> {
         let calls = fs::read_to_string(self.path("calls")).unwrap_or_default();
-        calls.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        // The other lines are runs of a job.
+        let relayed = calls.lines().filter(|l| l.starts_with('{'));
+        relayed.map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
     fn agents(&self, list: Value) {
@@ -1059,6 +1061,118 @@ fn every_outcome_of_a_message_is_told_apart() {
         // Without a key a repetition is new only when the first one is over and done with.
         assert_eq!(w.relayed().len() - before, 1 + sent_again, "{message}");
     }
+}
+
+#[test]
+fn a_message_is_accepted_first_and_answered_later() {
+    let w = World::new();
+    w.open_sessions(&[("one", "Task")]);
+    let mut s = w.server();
+    let send = json!({"session_id": "one", "message": "hello", "timeout_seconds": 0, "idempotency_key": "k"});
+    let r = s.call("send_to_session", send.clone());
+    assert_eq!(r["status"], "accepted", "{r}");
+    assert!(w.path("state/sends").join(str_of(&r, "send_id")).join("send.json").exists());
+    // The acceptance outlives the server, and asking again is not sending again.
+    s.stop();
+    let mut s = w.server();
+    s.call("send_to_session", send);
+    let done = s.call("get_session_status", json!({"session_id": "one", "wait_seconds": 20}));
+    assert_eq!(done["messages"][0]["status"], "completed", "{done}");
+    assert_eq!(done["messages"][0]["send_id"], r["send_id"]);
+    assert_eq!(done["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(w.relayed().len(), 1);
+}
+
+#[test]
+fn the_short_way_for_chief_keeps_the_rules() {
+    let w = World::new();
+    w.open_sessions(&[("one", "Task")]);
+    let bin = w.path("home/.cargo/bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cc-bridge"), bin.join("cc-bridge")).unwrap();
+    let run = |args: &[&str], input: &str| {
+        let plain = w.command();
+        let mut c = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/chief-bridge"));
+        c.args(args).envs(plain.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        // As Chief did once: a state directory of its own.
+        c.env("CC_BRIDGE_STATE_DIR", w.path("elsewhere")).env("HOME", w.path("home"));
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        // A refusal does not read its input.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    let repo = w.repo.to_str().unwrap();
+    for refused in [
+        &["cleanup", "x"][..],
+        &["adopt", "one", repo],
+        &["send", "one", "hi"],
+        &["send", "one", "say --idempotency-key k"],
+        &["send", "one", "--", "--idempotency-key"],
+        &["dispatch", repo, "--", "--idempotency-key=k"],
+        &["dispatch", repo, "x", "--idempotency-key", "k", "--allow", "Bash"],
+        &["dispatch", repo, "x", "--idempotency-key", "k", "--no-worktree"],
+        &[],
+    ] {
+        assert_eq!(run(refused, "").status.code(), Some(64), "{refused:?}");
+    }
+    // Neither directly nor through a job that somebody else started this way.
+    let bypass = ["dispatch", repo, "x", "--permission-mode", "bypassPermissions"];
+    let direct = [&bypass[..], &["--idempotency-key", "k"]].concat();
+    assert!(!run(&direct, "").status.success());
+    let mut other = w.command();
+    let state = w.path("home/.local/state/cc-bridge");
+    let out = other.args(bypass).env("CC_BRIDGE_STATE_DIR", &state).output().unwrap();
+    let job: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let job = str_of(&job, "job_id");
+    let done = run(&["status", job, "--wait", "20"], "");
+    let done: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let session = str_of(&done, "session_id");
+    for again in [["resume", job], ["send", session]] {
+        let out = run(&[&again[..], &["more", "--idempotency-key", "k2"]].concat(), "");
+        let all = format!("{out:?}");
+        assert!(!out.status.success() && all.contains("not_allowed"), "{all}");
+    }
+    // Too long is refused, also when the cut falls on a space.
+    let long = format!("{} tail", "x".repeat(100_000));
+    let out = run(&["dispatch", repo, "-", "--idempotency-key", "long"], &long);
+    assert!(!out.status.success(), "{out:?}");
+
+    let text = "It's \"quoted\" $(touch pwned) `id`\nand has two lines";
+    // The key alone finds the state again, so it has to be the default directory.
+    let out = run(&["send", "one", "-", "--idempotency-key", "k"], &format!("{text}\n"));
+    assert!(out.status.success(), "{out:?}");
+    assert!(!w.path("elsewhere").exists());
+    let sends = w.path("home/.local/state/cc-bridge/sends");
+    assert_eq!(fs::read_dir(sends).unwrap().count(), 1);
+    // The fake relay finds no open session, because the wrapper hides the test's override.
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(answer["send_id"].is_string(), "{answer}");
+    assert!(str_of(&w.relayed()[0], "message").contains(&format!("\n\n{text}\n\n")));
+}
+
+#[test]
+fn one_status_call_can_wait_for_the_end() {
+    let w = World::new();
+    let mut s = w.server();
+    let job = s.dispatch(&w.repo, "short");
+    let id = str_of(&job, "job_id");
+    let started = Instant::now();
+    let early = s.call("get_task_status", json!({"job_id": id, "wait_seconds": 1}));
+    assert_eq!(early["status"], "running");
+    // Other calls are answered while one waits.
+    let waiting = s.send(
+        "tools/call",
+        json!({"name": "get_task_status",
+        "arguments": {"job_id": id, "wait_seconds": 30}}),
+    );
+    let other = s.send("tools/call", json!({"name": "list_tasks", "arguments": {}}));
+    assert_eq!(s.read()["id"], other);
+    let done = s.read();
+    assert_eq!(done["id"], waiting);
+    assert_eq!(Server::unpack(&done).unwrap()["status"], "succeeded");
+    assert!(started.elapsed() < Duration::from_secs(15), "it did not wait for the whole time");
 }
 
 #[test]

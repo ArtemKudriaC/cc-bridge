@@ -18,7 +18,8 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
 const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
 
 const INSTRUCTIONS: &str = "Runs Claude Code sessions in the background. dispatch_task returns at \
-once; poll get_task_status (every 30 to 60 s) until the status is succeeded, failed or cancelled. \
+once; call get_task_status with wait_seconds=45, which answers as \
+soon as the run ends, until the status is succeeded, failed or cancelled. \
 Review the diff yourself before you trust the result, then resume_task to ask for fixes and \
 cleanup_task when the work is merged or dropped. For a session that is already open in Claude \
 Desktop or a terminal: discover_sessions, get_session_status, then send_to_session.";
@@ -277,6 +278,8 @@ pub fn tools() -> Vec<Value> {
             &["job_id"],
             json!({
                 "job_id": job_id(),
+                "wait_seconds": number(0, "Answer as soon as the run has ended, at the latest after \
+                    this time. Default 0; use 45 instead of polling"),
                 "include_diff": flag(false, "Add the diff itself"),
                 "max_diff_chars": number(0, "Cut the diff here (default 8000)"),
             }),
@@ -362,6 +365,7 @@ pub fn tools() -> Vec<Value> {
             &["session_id"],
             json!({
                 "session_id": session_id(),
+                "wait_seconds": number(0, "Wait this long for the answer to the latest message"),
                 "include_summary": flag(true, "Add short previews of the last prompt and reply"),
             }),
         ),
@@ -381,15 +385,16 @@ pub fn tools() -> Vec<Value> {
             "send_to_session",
             "write",
             "Send an instruction to a session, also one that is open and working in Claude Desktop or \
-             a terminal, without restarting it. Waits for the answer. `queued` means not read yet, \
-             `delivered` read but not answered, `completed` answered: read `response` to learn \
+             a terminal, without restarting it. Waits for the answer. `accepted` means on its way, \
+             `queued` not read yet, `delivered` read but not answered, `completed` answered: read `response` to learn \
              whether the session followed the message, because it may decline. Repeating a call \
              with the same idempotency_key waits further and never sends twice.",
             &["session_id", "message"],
             json!({
                 "session_id": session_id(),
                 "message": text("The instruction, in full sentences; it reaches the session as is"),
-                "timeout_seconds": number(1, "How long to wait for the answer. Default 45"),
+                "timeout_seconds": number(0, "How long to wait for the answer. Default 45; 0 returns \
+                    `accepted` at once, then get_session_status with wait_seconds gives the answer"),
                 "delivery_mode": choice(&["immediate", "after_handoff"], "Default immediate. \
                     after_handoff keeps the message until the session was closed and adopted"),
                 "idempotency_key": key(),

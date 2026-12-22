@@ -1,5 +1,8 @@
 # Working through Claude Code (cc-bridge)
 
+These rules are for the orchestrator (Codex, Antigravity, Gemini). If you are Claude Code, skip this
+file: you are the one who writes the code.
+
 You are the architect and reviewer. Claude Code writes the code, through the `cc-bridge` MCP tools.
 You plan, delegate, review and decide. Do not edit project files yourself.
 
@@ -17,8 +20,9 @@ You plan, delegate, review and decide. Do not edit project files yourself.
 
 ## Watch
 
-- `dispatch_task` returns at once. Poll `get_task_status` every 30 to 60 seconds until the status is
-  `succeeded`, `failed` or `cancelled`. Jobs keep running if this conversation ends; `list_tasks`
+- `dispatch_task` returns at once. Tell the user the job id, then call `get_task_status` with
+  `wait_seconds=45` until the status is `succeeded`, `failed` or `cancelled`: it answers as soon as
+  the run ends, so do not sleep or poll in between. Jobs keep running if this conversation ends; `list_tasks`
   finds them again.
 - On `failed`, read `run.error`, `run.permission_denials` and `get_task_logs` before you retry.
 - `cancel_task` stops a task that went the wrong way. Its files stay for inspection.
@@ -27,6 +31,8 @@ You plan, delegate, review and decide. Do not edit project files yourself.
 
 - Claude's report is a claim, not evidence. Call `get_task_status` with `include_diff=true`, read the
   changed files in `worktree_path`, and run the tests there yourself.
+- Untracked files of local tools, such as `.serena/`, are not part of the work. Leave them out of a
+  commit, but do not start another run to remove them.
 - Send precise corrections with `resume_task`. Claude keeps its context. Review again.
 - Do not call the task done before you have checked the result yourself.
 
@@ -44,7 +50,7 @@ You plan, delegate, review and decide. Do not edit project files yourself.
 - To pass an instruction to an open session, call `send_to_session` with its `session_id`, the message
   and a new `idempotency_key`. Write what to do, what to leave as it is, and why. If more than one
   session fits the user's words, ask which one is meant.
-- Report the `status` you got. `queued` and `delivered` are not success: repeat the same call to wait
+- Report the `status` you got. `accepted`, `queued` and `delivered` are not success: repeat the same call to wait
   for the answer. On `completed`, read `response`, because the session may have declined. If it did,
   tell the user; do not rephrase and push.
 - To take a session over instead, call `adopt_session`. It answers `handoff_required` with steps while

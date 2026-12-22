@@ -1,0 +1,27 @@
+#!/bin/sh
+# The short way from Chief to cc-bridge, without a Codex run in between. Install it as
+# ~/.local/bin/chief-bridge. It offers only what needs no review and keeps the safety rules that
+# Chief could otherwise forget: one state directory, a key against sending twice, no deleting.
+set -eu
+unset CC_BRIDGE_STATE_DIR XDG_STATE_HOME CC_BRIDGE_TEST_ASSUME_VISIBLE
+export CC_BRIDGE_REFUSE_BYPASS=1
+export CLAUDE_BIN="${CLAUDE_BIN:-$HOME/.local/bin/claude}"
+refuse() { echo "chief-bridge: $1" >&2; exit 64; }
+
+case "${1-}" in
+  discover | session | list | status | logs | cancel | doctor) ;;
+  send | dispatch | resume)
+    # Argument by argument, because the text of a message may contain the words too. After -- there
+    # are no options any more.
+    key=
+    for argument; do
+      case "$argument" in
+        --) break ;;
+        --idempotency-key | --idempotency-key=*) key=1 ;;
+        --allow | --allow=* | --no-worktree) refuse "$argument is not available here; use Codex" ;;
+      esac
+    done
+    [ -n "$key" ] || refuse "$1 needs --idempotency-key" ;;
+  *) refuse "only discover, session, list, status, logs, cancel, doctor, send, dispatch, resume; use Codex for the rest" ;;
+esac
+exec "$HOME/.cargo/bin/cc-bridge" "$@"

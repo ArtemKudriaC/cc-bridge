@@ -21,6 +21,8 @@ use crate::state::{self, Store};
 use crate::{git, process, worker};
 
 const MAX_TEXT_CHARS: usize = 200_000;
+/// Between two looks at a job while a call waits for it.
+const POLL: Duration = Duration::from_millis(200);
 const RESULT_CHARS: usize = 8_000;
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
 
@@ -69,6 +71,9 @@ pub struct Dispatch {
 #[serde(deny_unknown_fields)]
 pub struct GetStatus {
     pub job_id: String,
+    /// Answer as soon as the run has ended, or after this time.
+    #[serde(default)]
+    pub wait_seconds: u64,
     #[serde(default)]
     pub include_diff: bool,
     #[serde(default = "default_chars")]
@@ -145,6 +150,9 @@ pub struct Discover {
 #[serde(deny_unknown_fields)]
 pub struct SessionStatus {
     pub session_id: String,
+    /// Answer as soon as the latest message is settled, or after this time.
+    #[serde(default)]
+    pub wait_seconds: u64,
     #[serde(default = "yes")]
     pub include_summary: bool,
 }
@@ -202,6 +210,11 @@ fn check_key(key: Option<&String>) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// How long one call may wait. A client gives up earlier, but its call must not hang for ever.
+fn patience(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.min(600))
 }
 
 fn check_turns(max_turns: Option<u32>) -> Result<()> {
@@ -349,6 +362,7 @@ impl Service {
     // ---- managed tasks ----
 
     pub fn dispatch(&self, req: Dispatch) -> Result<Value> {
+        self.check_mode(&req.permission_mode)?;
         claude::validate_prompt(&req.prompt)?;
         check_turns(req.max_turns)?;
         check_key(req.idempotency_key.as_ref())?;
@@ -450,7 +464,12 @@ impl Service {
     }
 
     pub fn status(&self, req: GetStatus) -> Result<Value> {
+        let (started, wait) = (Instant::now(), patience(req.wait_seconds));
         let mut job = self.refresh(&req.job_id)?;
+        while job.status.is_active() && started.elapsed() < wait {
+            std::thread::sleep(POLL);
+            job = self.refresh(&req.job_id)?;
+        }
         let mut observation = None;
         if job.status.is_external() {
             job = self.reobserve(&job.job_id, &mut observation)?;
@@ -580,9 +599,18 @@ impl Service {
         Ok(self.launched(&job, &run_id, false))
     }
 
+    fn check_mode(&self, mode: &str) -> Result<()> {
+        if self.config.refuse_bypass && mode == "bypassPermissions" {
+            let message = "this caller may not start a run with bypassPermissions";
+            return Err(Error::new("not_allowed", message));
+        }
+        Ok(())
+    }
+
     /// Two processes on one session would mix their writes in one transcript, so every doubt
     /// about a session that is not ours from the start blocks the run.
     fn check_resumable(&self, job: &Job) -> Result<()> {
+        self.check_mode(&job.runtime.permission_mode)?;
         if job.status.is_active() {
             let message =
                 format!("job {} is {:?}; wait or cancel it first", job.job_id, job.status);
@@ -1063,6 +1091,14 @@ impl Service {
     }
 
     pub fn session_status(&self, req: SessionStatus) -> Result<Value> {
+        state::check_id("session_id", &req.session_id)?;
+        if req.wait_seconds > 0
+            // A broken record is reported below, next to what is known about the session.
+            && let Ok(sent) = self.store.sent_to(&req.session_id)
+            && let Some(latest) = sent.first()
+        {
+            latest.wait(&self.store, patience(req.wait_seconds))?;
+        }
         let job = self.job_for_session(&req.session_id)?;
         let job = job.map(|j| self.refresh(&j.job_id)).transpose()?;
         let until = job.as_ref().and_then(|j| j.runs.last()?.finished_at);
@@ -1271,7 +1307,7 @@ impl Service {
 
     /// Delivers to a session that is open elsewhere.
     fn send_live(&self, req: &Send) -> Result<Route> {
-        let timeout = Duration::from_secs(req.timeout_seconds.clamp(1, 600));
+        let timeout = patience(req.timeout_seconds);
         let later = req.delivery_mode == DeliveryMode::AfterHandoff;
         let guard = self.store.lock_sends()?;
         let sent = self.store.all_sent()?;
@@ -1413,10 +1449,17 @@ enum Route {
     Queue(File),
 }
 
-/// `status` says only what was observed. `timed_out` means that nothing is known.
+/// `status` says only what was observed. `accepted` means that the message is on record and its relay
+/// runs, `timed_out` that nothing is known.
 fn live_receipt((state, mut details): (State, Value)) -> Value {
     let (status, next_step) = match state {
-        State::Sending | State::Uncertain => (
+        State::Sending => (
+            "accepted",
+            Some(
+                "it is being delivered; get_session_status with wait_seconds waits for the answer",
+            ),
+        ),
+        State::Uncertain => (
             "timed_out",
             Some("look at get_session_status later; cc-bridge never sends this message again"),
         ),

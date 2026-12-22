@@ -1,11 +1,12 @@
 //! Command line: the same operations as the MCP tools, printed as JSON.
 
+use std::io::Read;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
-use crate::claude::PERMISSION_MODES;
+use crate::claude::{MAX_PROMPT_BYTES, PERMISSION_MODES};
 use crate::config::Config;
 use crate::error::Result;
 use crate::jobs::{Source, Status};
@@ -35,6 +36,7 @@ enum Command {
     /// Start a task in the background
     Dispatch {
         repo_path: PathBuf,
+        /// The task, or - to read it from stdin
         prompt: String,
         #[arg(long, default_value = "HEAD")]
         base_ref: String,
@@ -65,11 +67,15 @@ enum Command {
         diff: bool,
         #[arg(long, default_value_t = 8000)]
         max_diff_chars: usize,
+        /// Wait up to this many seconds for the run to end
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
     },
     /// Send a follow-up to a finished job
     Resume {
         /// A job id, or a session id with --session
         id: String,
+        /// The follow-up, or - to read it from stdin
         prompt: String,
         #[arg(long)]
         session: bool,
@@ -125,7 +131,12 @@ enum Command {
         limit: usize,
     },
     /// Look at one session without touching it
-    Session { session_id: String },
+    Session {
+        session_id: String,
+        /// Wait up to this many seconds for the answer to the latest message
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+    },
     /// Take over a session that was started elsewhere
     Adopt {
         session_id: String,
@@ -136,11 +147,12 @@ enum Command {
     /// Send a message to an open or finished session, or queue it
     Send {
         session_id: String,
+        /// The message, or - to read it from stdin
         message: String,
         /// Keep the message until the session is free
         #[arg(long)]
         after_handoff: bool,
-        /// How long to wait for the answer, in seconds
+        /// How long to wait for the answer, in seconds; 0 returns once the message is accepted
         #[arg(long, default_value_t = default_timeout())]
         timeout: u64,
         #[arg(long)]
@@ -148,6 +160,21 @@ enum Command {
     },
     /// Check the installation
     Doctor,
+}
+
+/// `-` takes the text from stdin, so that no shell ever interprets it.
+fn text(argument: String) -> Result<String> {
+    if argument != "-" {
+        return Ok(argument);
+    }
+    let mut text = String::new();
+    // One byte more than allowed, so that a longer text is refused and not cut.
+    std::io::stdin().take(MAX_PROMPT_BYTES as u64 + 1).read_to_string(&mut text)?;
+    // Trimmed first, a cut text could look like one that just fits.
+    if text.len() <= MAX_PROMPT_BYTES {
+        text.truncate(text.trim_end().len());
+    }
+    Ok(text)
 }
 
 /// Runs the command. `None` means there is nothing to print.
@@ -185,7 +212,7 @@ pub fn run() -> Result<Option<Value>> {
             idempotency_key,
         } => service.dispatch(Dispatch {
             repo_path,
-            prompt,
+            prompt: text(prompt)?,
             base_ref,
             branch_name: branch,
             use_worktree: !no_worktree,
@@ -196,11 +223,13 @@ pub fn run() -> Result<Option<Value>> {
             disallowed_tools,
             idempotency_key,
         }),
-        Command::Status { job_id, diff, max_diff_chars } => {
-            service.status(GetStatus { job_id, include_diff: diff, max_diff_chars })
+        Command::Status { job_id, diff, max_diff_chars, wait } => {
+            let wait_seconds = wait;
+            service.status(GetStatus { job_id, wait_seconds, include_diff: diff, max_diff_chars })
         }
         Command::Resume { id, prompt, session, max_turns, idempotency_key } => {
             let (job_id, session_id) = if session { (None, Some(id)) } else { (Some(id), None) };
+            let prompt = text(prompt)?;
             service.resume(Resume { job_id, session_id, prompt, max_turns, idempotency_key })
         }
         Command::List { status, repo, limit } => {
@@ -220,8 +249,13 @@ pub fn run() -> Result<Option<Value>> {
             verify_reachable: verify,
             limit,
         }),
-        Command::Session { session_id } => {
-            service.session_status(SessionStatus { session_id, include_summary: true })
+        Command::Session { session_id, wait } => {
+            let wait_seconds = wait;
+            service.session_status(SessionStatus {
+                session_id,
+                wait_seconds,
+                include_summary: true,
+            })
         }
         Command::Adopt { session_id, repo_path, working_directory } => {
             service.adopt(Adopt { session_id, repo_path, working_directory })
@@ -233,7 +267,7 @@ pub fn run() -> Result<Option<Value>> {
             };
             service.send(Send {
                 session_id,
-                message,
+                message: text(message)?,
                 delivery_mode,
                 timeout_seconds: timeout,
                 idempotency_key,
