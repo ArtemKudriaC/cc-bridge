@@ -105,7 +105,7 @@ and takes them over only after they are closed.
 | Session | Watch | Adopt | Resume | Message while running | Checked with the real Claude Code 2.1.354 |
 |---|---|---|---|---|---|
 | Started by cc-bridge | yes | not needed | yes | no, queued for the next run | full cycle, also through Codex; resume after a cancel |
-| Terminal, open | yes | after closing it | after adoption | no | not yet |
+| Terminal, open | yes | after closing it | after adoption | no | refused while open; closed with `/exit`, adopted and resumed with its context |
 | Claude Desktop, open | yes | after closing it | after adoption | no | watching only |
 | Background (`claude --bg`) | yes | after `claude stop <id>` | after adoption | no | refused while open; stopped, adopted and resumed with its context |
 | Saved, closed (tested with `claude -p`) | yes | yes | yes | not applicable | refused while it ran, then adopted and resumed with its context |
