@@ -44,6 +44,7 @@ is still open.
 | Start | "In project X, add Y. Use Claude Code through cc-bridge." |
 | Progress | "How is it going?" Codex asks `get_task_status`. |
 | Change course | "Also handle Z." Codex uses `resume_task` when the current run ends. |
+| Open session | "Find the open Claude Desktop session of project X, tell me its progress and ask it to also do Y." Codex uses `discover_sessions`, `get_session_status` and `send_to_session`. |
 | Stop | "Cancel it." Codex uses `cancel_task`. |
 | Approve | Codex asks before `cleanup_task`, because it can delete work. Answer in the task. |
 

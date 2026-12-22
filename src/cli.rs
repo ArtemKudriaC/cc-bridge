@@ -11,9 +11,9 @@ use crate::error::Result;
 use crate::jobs::{Source, Status};
 use crate::service::{
     Adopt, Cancel, Cleanup, DeliveryMode, Discover, Dispatch, GetStatus, List, Logs, Resume, Send,
-    Service, SessionStatus, Stream,
+    Service, SessionStatus, Stream, default_timeout,
 };
-use crate::{mcp, worker};
+use crate::{mcp, relay, worker};
 
 #[derive(Parser)]
 #[command(version, about = "Runs headless Claude Code sessions for MCP orchestrators")]
@@ -28,6 +28,8 @@ enum Command {
     Serve,
     #[command(name = "__worker", hide = true)]
     Worker { job_id: String, run_id: String },
+    #[command(name = "__relay-guard", hide = true)]
+    RelayGuard { dir: PathBuf },
     /// Start a task in the background
     Dispatch {
         repo_path: PathBuf,
@@ -114,6 +116,9 @@ enum Command {
         /// Include saved sessions without a live process
         #[arg(long)]
         all: bool,
+        /// Ask a relay which sessions it can message; costs one small model call
+        #[arg(long)]
+        verify: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -126,13 +131,16 @@ enum Command {
         #[arg(long)]
         working_directory: Option<PathBuf>,
     },
-    /// Send a message to a session, or queue it
+    /// Send a message to an open or finished session, or queue it
     Send {
         session_id: String,
-        prompt: String,
+        message: String,
         /// Keep the message until the session is free
         #[arg(long)]
         after_handoff: bool,
+        /// How long to wait for the answer, in seconds
+        #[arg(long, default_value_t = default_timeout())]
+        timeout: u64,
         #[arg(long)]
         idempotency_key: Option<String>,
     },
@@ -143,13 +151,18 @@ enum Command {
 /// Runs the command. `None` means there is nothing to print.
 pub fn run() -> Result<Option<Value>> {
     let command = Cli::parse().command;
+    if let Command::RelayGuard { dir } = &command {
+        // Claude Code reads the answer from stdout, on one line.
+        println!("{}", relay::guard(dir)?);
+        return Ok(None);
+    }
     let config = Config::from_env()?;
     if let Command::Worker { job_id, run_id } = &command {
         return worker::run(&config, job_id, run_id).map(|()| None);
     }
     let service = Service::new(config)?;
     let value = match command {
-        Command::Worker { .. } => return Ok(None),
+        Command::Worker { .. } | Command::RelayGuard { .. } => return Ok(None),
         Command::Serve => return mcp::serve(service).map(|()| None),
         Command::Dispatch {
             repo_path,
@@ -193,10 +206,11 @@ pub fn run() -> Result<Option<Value>> {
         Command::Logs { job_id, run_id, stream, offset, max_chars } => {
             service.logs(Logs { job_id, run_id, stream, offset, max_chars })
         }
-        Command::Discover { repo, source, all, limit } => service.discover(Discover {
+        Command::Discover { repo, source, all, verify, limit } => service.discover(Discover {
             repo_path: repo,
             source_filter: source,
             include_inactive: all,
+            verify_reachable: verify,
             limit,
         }),
         Command::Session { session_id } => {
@@ -205,12 +219,18 @@ pub fn run() -> Result<Option<Value>> {
         Command::Adopt { session_id, repo_path, working_directory } => {
             service.adopt(Adopt { session_id, repo_path, working_directory })
         }
-        Command::Send { session_id, prompt, after_handoff, idempotency_key } => {
+        Command::Send { session_id, message, after_handoff, timeout, idempotency_key } => {
             let delivery_mode = match after_handoff {
                 true => DeliveryMode::AfterHandoff,
                 false => DeliveryMode::Immediate,
             };
-            service.send(Send { session_id, prompt, delivery_mode, idempotency_key })
+            service.send(Send {
+                session_id,
+                message,
+                delivery_mode,
+                timeout_seconds: timeout,
+                idempotency_key,
+            })
         }
         Command::Doctor => service.doctor(),
     }?;

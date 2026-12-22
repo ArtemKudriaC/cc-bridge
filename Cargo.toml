@@ -1,6 +1,6 @@
 [package]
 name = "cc-bridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Local MCP connector that lets Codex and other orchestrators run headless Claude Code sessions"

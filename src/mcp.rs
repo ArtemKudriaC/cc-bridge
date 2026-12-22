@@ -20,7 +20,8 @@ const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
 const INSTRUCTIONS: &str = "Runs Claude Code sessions in the background. dispatch_task returns at \
 once; poll get_task_status (every 30 to 60 s) until the status is succeeded, failed or cancelled. \
 Review the diff yourself before you trust the result, then resume_task to ask for fixes and \
-cleanup_task when the work is merged or dropped.";
+cleanup_task when the work is merged or dropped. For a session that is already open in Claude \
+Desktop or a terminal: discover_sessions, get_session_status, then send_to_session.";
 
 type Reply = Option<Value>;
 
@@ -348,13 +349,16 @@ pub fn tools() -> Vec<Value> {
                 "repo_path": text("Only sessions of this repository"),
                 "source_filter": choice(&sources, "Only this kind"),
                 "include_inactive": flag(false, "Also saved sessions that can be resumed"),
+                "verify_reachable": flag(false, "Test which open sessions can be messaged; takes \
+                    a few seconds and a very small model call"),
                 "limit": number(1, "Default 20"),
             }),
         ),
         tool(
             "get_session_status",
             "read",
-            "Look at one session without touching it: state, last activity, last reply.",
+            "Look at one session without touching it: state, last activity, last reply, and what became \
+             of the messages sent to it.",
             &["session_id"],
             json!({
                 "session_id": session_id(),
@@ -376,13 +380,18 @@ pub fn tools() -> Vec<Value> {
         tool(
             "send_to_session",
             "write",
-            "Send a message to a session. A running session cannot be messaged from outside: use \
-             after_handoff to queue the message and repeat the call once the session is free.",
-            &["session_id", "prompt", "delivery_mode"],
+            "Send an instruction to a session, also one that is open and working in Claude Desktop or \
+             a terminal, without restarting it. Waits for the answer. `queued` means not read yet, \
+             `delivered` read but not answered, `completed` answered: read `response` to learn \
+             whether the session followed the message, because it may decline. Repeating a call \
+             with the same idempotency_key waits further and never sends twice.",
+            &["session_id", "message"],
             json!({
                 "session_id": session_id(),
-                "prompt": text("The message"),
-                "delivery_mode": choice(&["immediate", "after_handoff"], "When to deliver"),
+                "message": text("The instruction, in full sentences; it reaches the session as is"),
+                "timeout_seconds": number(1, "How long to wait for the answer. Default 45"),
+                "delivery_mode": choice(&["immediate", "after_handoff"], "Default immediate. \
+                    after_handoff keeps the message until the session was closed and adopted"),
                 "idempotency_key": key(),
             }),
         ),

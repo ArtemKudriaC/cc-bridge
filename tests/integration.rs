@@ -76,6 +76,21 @@ impl World {
         fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
     }
 
+    /// Sessions that are open in Claude Desktop, given as id and name.
+    fn open_sessions(&self, sessions: &[(&str, &str)]) {
+        let row = |(id, name): &(&str, &str)| {
+            self.session(id, &self.repo, "claude-desktop");
+            json!({"sessionId": id, "name": name, "kind": "interactive", "pid": 1, "status": "idle"})
+        };
+        self.agents(sessions.iter().map(row).collect());
+    }
+
+    /// What really went out, as recipient and text.
+    fn relayed(&self) -> Vec<Value> {
+        let calls = fs::read_to_string(self.path("calls")).unwrap_or_default();
+        calls.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
     fn agents(&self, list: Value) {
         fs::write(self.path("agents.json"), list.to_string()).unwrap();
     }
@@ -979,4 +994,134 @@ fn cancel_always_hits_the_run_it_marked() {
         assert_eq!(started["run_id"], cancelled["run_id"]);
         assert_eq!(s.call("get_task_status", json!({"job_id": id}))["status"], "cancelled");
     }
+}
+
+#[test]
+fn a_message_reaches_an_open_session_once_and_unchanged() {
+    let w = World::new();
+    w.open_sessions(&[("one", "First task"), ("two", "Second task"), ("three", "Third task")]);
+    let mut s = w.server();
+    let text = "Use \"quotes\", $HOME, `ticks`, 'single' and \u{44f}.\nSecond line.";
+    let send = json!({"session_id": "two", "message": text, "idempotency_key": "k"});
+    let r = s.call("send_to_session", send.clone());
+    assert_eq!((&r["status"], &r["acknowledged"]), (&json!("completed"), &json!(true)), "{r}");
+    assert_eq!((&r["message_id"], &r["session_id"]), (&json!("msg-1"), &json!("two")));
+    assert!(str_of(&r, "response").ends_with("I followed it."));
+    let again = s.call("send_to_session", send.clone());
+    assert_eq!((&again["send_id"], &again["status"]), (&r["send_id"], &json!("completed")));
+    // Even with the other delivery mode, and after a restart of the server.
+    s.stop();
+    let mut s = w.server();
+    let mut later = send;
+    later["delivery_mode"] = json!("after_handoff");
+    assert_eq!(s.call("send_to_session", later)["send_id"], r["send_id"]);
+
+    let calls = w.relayed();
+    assert_eq!(calls.len(), 1, "sent once although the relay tried twice: {calls:?}");
+    assert_eq!(calls[0]["to"], "Second task");
+    assert!(str_of(&calls[0], "message").contains(&format!("\n\n{text}\n\n")));
+    let status = s.call("get_session_status", json!({"session_id": "two"}));
+    assert_eq!(status["messages"][0]["status"], "completed");
+    let other = s.call("get_session_status", json!({"session_id": "one"}));
+    assert_eq!(other["messages"], Value::Null);
+    assert_eq!(s.call("list_tasks", json!({}))["total"], 0, "watching creates no job");
+
+    let reused = json!({"session_id": "one", "message": text, "idempotency_key": "k"});
+    assert_eq!(s.error("send_to_session", reused), "idempotency_conflict");
+}
+
+#[test]
+fn every_outcome_of_a_message_is_told_apart() {
+    let w = World::new();
+    w.open_sessions(&[("one", "Task")]);
+    let mut s = w.server();
+    for (message, status, sent_again) in [
+        ("busy: stop at five", "completed", 1),
+        ("ignore this", "completed", 1),
+        ("silent", "delivered", 0),
+        ("unread", "queued", 0),
+        ("held", "held", 0),
+        ("vanish", "timed_out", 0),
+        ("blocked by a hook", "refused", 0),
+        ("refused", "refused", 1),
+        ("fail", "unsupported", 1),
+    ] {
+        let args = json!({"session_id": "one", "message": message, "timeout_seconds": 3});
+        let before = w.relayed().len();
+        let r = s.call("send_to_session", args.clone());
+        assert_eq!(r["status"], status, "{r}");
+        assert_eq!(r["delivered_at"].is_string(), matches!(status, "completed" | "delivered"));
+        if message.starts_with("ignore") {
+            assert_eq!(r["acknowledged"], false);
+        }
+        s.call("send_to_session", args);
+        // Without a key a repetition is new only when the first one is over and done with.
+        assert_eq!(w.relayed().len() - before, 1 + sent_again, "{message}");
+    }
+}
+
+#[test]
+fn simultaneous_calls_send_one_message() {
+    let w = World::new();
+    w.open_sessions(&[("one", "Task")]);
+    let mut s = w.server();
+    let args = json!({"name": "send_to_session", "arguments":
+        {"session_id": "one", "message": "hello", "idempotency_key": "same"}});
+    for _ in 0..4 {
+        s.send("tools/call", args.clone());
+    }
+    let answers: Vec<_> = (0..4).map(|_| Server::unpack(&s.read()).unwrap()).collect();
+    assert!(answers.iter().all(|a| a["send_id"] == answers[0]["send_id"]), "{answers:?}");
+    assert_eq!(w.relayed().len(), 1);
+}
+
+#[test]
+fn an_unclear_or_closed_target_gets_nothing() {
+    let w = World::new();
+    w.open_sessions(&[("one", "Same name"), ("two", "same NAME"), ("three", "Other")]);
+    w.session("closed", &w.repo, "claude-desktop");
+    let mut s = w.server();
+    let send = |id: &str| json!({"session_id": id, "message": "hello"});
+    assert_eq!(s.error("send_to_session", send("one")), "ambiguous_session");
+    assert_eq!(s.error("send_to_session", send("../one")), "invalid_argument");
+    assert_eq!(s.error("send_to_session", send("nobody")), "session_not_found");
+    assert_eq!(s.call("send_to_session", send("closed"))["code"], "handoff_required");
+    assert!(w.relayed().is_empty());
+
+    let rule = json!({"permissions": {"deny": ["SendMessage"]}});
+    fs::write(w.path("claude/settings.json"), rule.to_string()).unwrap();
+    assert_eq!(s.error("send_to_session", send("three")), "not_allowed");
+    fs::remove_file(w.path("claude/settings.json")).unwrap();
+    assert!(w.relayed().is_empty());
+
+    // A relay that cannot start its work sent nothing, so the call may be repeated.
+    fs::write(w.path("agents.json.broken"), "").unwrap();
+    let r = s.call("send_to_session", send("three"));
+    assert_eq!(r["status"], "unsupported");
+    assert!(str_of(&r, "reason").contains("not logged in"), "{r}");
+    fs::remove_file(w.path("agents.json.broken")).unwrap();
+    assert_eq!(s.call("send_to_session", send("three"))["status"], "completed");
+}
+
+#[test]
+fn discovery_shows_whom_a_message_can_reach() {
+    let w = World::new();
+    w.open_sessions(&[("one", "Task"), ("two", "Twin"), ("three", "Twin"), ("four", "Hidden")]);
+    let mut s = w.server();
+    let mut reachable = |verify: bool| {
+        let found = s.call("discover_sessions", json!({"verify_reachable": verify}));
+        assert_eq!(found["sessions"].as_array().unwrap().len(), 4, "no duplicates");
+        ["one", "two", "three", "four"].map(|id| {
+            let rows = found["sessions"].as_array().unwrap();
+            rows.iter().find(|r| r["session_id"] == id).unwrap().clone()
+        })
+    };
+    let [one, two, ..] = reachable(false);
+    assert_eq!((&one["reachable"], &two["reachable"]), (&json!("not_verified"), &json!(false)));
+    let [one, two, _, four] = reachable(true);
+    assert_eq!(one["reachable"], true);
+    assert_eq!(one["discovery_source"], json!(["claude_agents", "transcript", "relay"]));
+    assert!(one["capabilities"].as_array().unwrap().contains(&json!("message")));
+    assert!(str_of(&two, "unreachable_because").contains("rename"));
+    assert_eq!(four["reachable"], false);
 }

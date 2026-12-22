@@ -2,7 +2,8 @@
 
 A small local MCP server that lets an orchestrator (OpenAI Codex, Antigravity or Gemini CLI) run
 headless Claude Code sessions in the background, each in its own git worktree, then review the diff and
-send follow-ups.
+send follow-ups. It can also find sessions that are open in Claude Desktop or a terminal, and pass them an
+instruction while they work.
 
 It only executes. It has no model of its own, no daemon, no network port, no terminal scraping. State is
 plain files in `~/.local/state/cc-bridge`.
@@ -92,22 +93,21 @@ code itself. For the way from an iPhone see [docs/chief.md](docs/chief.md).
 | `discover_sessions` | Claude Code sessions on this machine, whoever started them |
 | `get_session_status` | One session, read-only |
 | `adopt_session` | Takes over a session that is closed elsewhere, with its history |
-| `send_to_session` | Delivers a message to a free session, or queues it until the handoff |
+| `send_to_session` | Passes a message to a session, also to one that is open and working, and waits for the answer |
 
 The same operations exist as commands (`cc-bridge --help`) and print JSON.
 
 ## Sessions started elsewhere
 
-Claude Code documents no way for another program to send a message into a running local session, and two
-processes on one session would mix their writes in one transcript. So cc-bridge watches open sessions,
-and takes them over only after they are closed.
+cc-bridge can watch an open session and send it messages. It takes a session over only after it is closed,
+because two processes on one session would mix their writes in one transcript.
 
 | Session | Watch | Adopt | Resume | Message while running | Checked with the real Claude Code 2.1.354 |
 |---|---|---|---|---|---|
-| Started by cc-bridge | yes | not needed | yes | no, queued for the next run | full cycle, also through Codex; resume after a cancel |
-| Terminal, open | yes | after closing it | after adoption | no | refused while open; closed with `/exit`, adopted and resumed with its context |
-| Claude Desktop, open | yes | after closing it | after adoption | no | watching only |
-| Background (`claude --bg`) | yes | after `claude stop <id>` | after adoption | no | refused while open; stopped, adopted and resumed with its context |
+| Started by cc-bridge | yes | not needed | yes | queued for the next run | full cycle, also through Codex; resume after a cancel |
+| Terminal, open | yes | after closing it | after adoption | yes | message idle and busy; adoption refused while open; closed with `/exit`, adopted and resumed with its context |
+| Claude Desktop, open | yes | after closing it | after adoption | yes | message idle, busy, and to three sessions at once |
+| Background (`claude --bg`) | yes | after `claude stop <id>` | after adoption | yes, not tried | adoption refused while open; stopped, adopted and resumed with its context |
 | Saved, closed (tested with `claude -p`) | yes | yes | yes | not applicable | refused while it ran, then adopted and resumed with its context |
 | Cloud | no local list | no | no | not by cc-bridge; Claude Code has `claude -p --cloud <id>` | no |
 
@@ -115,6 +115,34 @@ An open session gives `handoff_required` with the steps to close it. cc-bridge n
 It calls a session ended only if Claude Code lists no process for it, other processes are visible at all,
 and the transcript was quiet for 30 seconds. Any doubt is reported as `external_unknown` and blocks
 adoption. If you reopen a session after adoption, `resume_task` refuses until it is closed again.
+
+### Messages to an open session
+
+Claude Code can message another open session only from inside a session, with its `SendMessage` tool; there
+is no command for it. So for each message cc-bridge starts one short `claude -p` run with that single tool
+and a small model, which costs about 0.1 US cents and a few seconds. The model only triggers the tool: a
+hook fills in the recipient and the exact text, and lets it run once. The open session is not restarted,
+resumed or forked, and its transcript is only read.
+
+| `status` | What was observed |
+|---|---|
+| `queued` | It is in the session's inbox and has not been read |
+| `delivered` | It is part of the session's conversation; no answer yet |
+| `completed` | The session ended that turn. `response` is its answer, `acknowledged` whether it names this message |
+| `held` | The session wants its user's approval first. Claude Desktop cannot ask, so there the message expires |
+| `refused` | The session accepts no such messages, or one of its prompt hooks dropped it; see `reason` |
+| `timed_out` | Unknown. It may have been sent, so cc-bridge never sends it again |
+| `unsupported` | Nothing was sent; see `reason` |
+
+- An idle session answers at once. A busy one reads the message between two steps of its work.
+- **The session decides whether it follows a message.** It sees that the text comes from another program, not
+  from you, and may decline or ignore it. Every message asks it to say so; read `response`.
+- Repeating a call with the same `idempotency_key` waits further and never sends twice. The default wait is
+  45 s, because Codex gives up on a tool call after 60 s.
+- Claude Code delivers by session name. If two open sessions share one, nothing is sent: rename one.
+- `verify_reachable` in `discover_sessions` asks Claude Code which sessions can be reached at this moment.
+- The relay does not load your user settings. A `deny` or `ask` rule for `SendMessage` in them still stops
+  cc-bridge, and managed policy always applies.
 
 ## Safety
 
@@ -140,6 +168,7 @@ restart of the client.
 ~/.local/state/cc-bridge/
   jobs/<job_id>/meta.json                 the record: written to a temporary file, synced, renamed
   jobs/<job_id>/runs/<run_id>/*.log       raw output of every run, never overwritten
+  sends/<send_id>/                        one message to an open session and the output of its relay
   worktrees/<job_id>/
 ```
 
@@ -169,8 +198,9 @@ Set them for the server and for your shell alike, or the two will see different 
 - `total_cost_usd` is Claude Code's estimate and covers the whole conversation after a resume.
 - A new worktree has no ignored files such as `.env` or `node_modules`. Ignored files created there later
   are deleted by `cleanup_task` without a warning.
-- The transcript format of Claude Code is internal. If it changes, titles and previews may go missing;
-  the decision whether a session is free does not depend on them.
+- The transcript format of Claude Code is internal. If it changes, titles and previews may go missing, and
+  messages stay `queued` although they arrived. The decision whether a session is free, and whether a
+  message was sent, does not depend on it.
 - Built and used on macOS on Apple silicon. On Linux only the automated tests run.
 
 ## Troubleshooting
@@ -180,6 +210,8 @@ Set them for the server and for your shell alike, or the two will see different 
 | `cannot start claude` | Set `CLAUDE_BIN` to an absolute path in the MCP configuration |
 | Claude reports refused tools | See `permission_denials` and pass them in `allowed_tools` |
 | Every session is `external_unknown` | cc-bridge runs in a sandbox that hides processes, see `cc-bridge doctor` |
+| `ambiguous_session` | Two open sessions have the same name: rename one in its title |
+| A message is `refused` by a hook | A `UserPromptSubmit` hook in that session failed; it would drop your own prompt too |
 | `job_busy` | A run is in progress: wait or `cancel_task` |
 | `dirty_worktree`, `unmerged_commits` | Commit or merge the work, or pass `force` to drop it |
 | Claude says you are not signed in | Run `claude` once in a terminal. If you use an API key, add it to the server's `env` |
