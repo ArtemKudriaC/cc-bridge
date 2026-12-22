@@ -49,3 +49,16 @@ is still open.
 
 Jobs do not depend on the phone, on Chief or on Codex: once dispatched they run to the end, and
 `cc-bridge list` on the Mac shows them.
+
+## What was checked
+
+On 2026-12-22 a request to Chief started a job on the Mac. Claude wrote the code in its own worktree and 16
+tests passed. Chief then sent a follow-up to the same session, which still knew a marker given only in
+conversation. Nothing was committed or merged.
+
+- The ChatGPT app's local executor was connected during the job, and Codex on the Mac recorded no thread of
+  its own. So look for the work in `cc-bridge list`, not among your local Codex sessions.
+- The logs on the Mac do not show which device a message was typed on. That it was the iPhone is the
+  user's statement.
+- They also do not show whether the agent used the MCP server or the `cc-bridge` command. Both write the
+  same record.
