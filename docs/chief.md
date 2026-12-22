@@ -1,0 +1,51 @@
+# Chief (a ChatGPT dot) on iPhone
+
+```
+ChatGPT on iPhone -> Chief -> Codex on this Mac -> cc-bridge -> Claude Code -> git worktree
+```
+
+The phone never talks to cc-bridge. Chief asks Codex on the Mac, and Codex starts cc-bridge as a
+local MCP server. No tunnel and no open port is needed.
+
+## Set up once
+
+1. On the Mac, add cc-bridge to Codex as in the [README](../README.md#openai-codex) and restart the
+   ChatGPT app, so that Codex reads the new configuration.
+2. In the ChatGPT desktop app open Chief's profile. Under **Computers** choose **Allow**, then
+   **Allow access**. This is separate from connecting the computer to Codex.
+3. On the iPhone open the sidebar, **Customize**, **Behavior**, choose Chief, and paste the text below
+   into **How Chief handles tasks**. Save.
+4. Put [ORCHESTRATOR.md](../templates/ORCHESTRATOR.md) into the project's `AGENTS.md`, or into
+   `~/.codex/AGENTS.md` for all projects.
+
+Keep the Mac online with the ChatGPT app open while Chief uses it.
+
+## Instructions for Chief
+
+```text
+For engineering work, start a task in local Codex on my Mac, in the project I name. Do not use a cloud
+environment and do not write the code yourself. Tell Codex to work as the orchestrator: delegate the
+implementation to Claude Code through the cc-bridge MCP tools, review the git diff, and run the tests
+itself. If cc-bridge is not available there, stop and tell me.
+
+Send me the Codex task name and the cc-bridge job ids when work starts. When I ask how it is going,
+have Codex call get_task_status and give me the current state, not a guess. Pass my extra instructions
+to the same Codex task.
+
+Ask me before anything is committed to a main branch, merged, pushed, deployed or deleted. Report as
+done only what Codex has verified: what changed, the branch, which tests ran and their result, and what
+is still open.
+```
+
+## Day to day
+
+| You want | Say to Chief |
+|---|---|
+| Start | "In project X, add Y. Use Claude Code through cc-bridge." |
+| Progress | "How is it going?" Codex asks `get_task_status`. |
+| Change course | "Also handle Z." Codex uses `resume_task` when the current run ends. |
+| Stop | "Cancel it." Codex uses `cancel_task`. |
+| Approve | Codex asks before `cleanup_task`, because it can delete work. Answer in the task. |
+
+Jobs do not depend on the phone, on Chief or on Codex: once dispatched they run to the end, and
+`cc-bridge list` on the Mac shows them.

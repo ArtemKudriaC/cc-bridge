@@ -1,0 +1,218 @@
+//! Command line: the same operations as the MCP tools, printed as JSON.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use serde_json::Value;
+
+use crate::claude::PERMISSION_MODES;
+use crate::config::Config;
+use crate::error::Result;
+use crate::jobs::{Source, Status};
+use crate::service::{
+    Adopt, Cancel, Cleanup, DeliveryMode, Discover, Dispatch, GetStatus, List, Logs, Resume, Send,
+    Service, SessionStatus, Stream,
+};
+use crate::{mcp, worker};
+
+#[derive(Parser)]
+#[command(version, about = "Runs headless Claude Code sessions for MCP orchestrators")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the MCP server on stdin and stdout
+    Serve,
+    #[command(name = "__worker", hide = true)]
+    Worker { job_id: String, run_id: String },
+    /// Start a task in the background
+    Dispatch {
+        repo_path: PathBuf,
+        prompt: String,
+        #[arg(long, default_value = "HEAD")]
+        base_ref: String,
+        #[arg(long)]
+        branch: Option<String>,
+        /// Run in the repository itself instead of a new worktree
+        #[arg(long)]
+        no_worktree: bool,
+        #[arg(long, default_value = "acceptEdits", value_parser = PERMISSION_MODES)]
+        permission_mode: String,
+        #[arg(long)]
+        max_turns: Option<u32>,
+        #[arg(long)]
+        model: Option<String>,
+        /// May be repeated
+        #[arg(long = "allow", value_name = "TOOL")]
+        allowed_tools: Vec<String>,
+        /// May be repeated
+        #[arg(long = "deny", value_name = "TOOL")]
+        disallowed_tools: Vec<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Show a job, its result and what changed
+    Status {
+        job_id: String,
+        #[arg(long)]
+        diff: bool,
+        #[arg(long, default_value_t = 8000)]
+        max_diff_chars: usize,
+    },
+    /// Send a follow-up to a finished job
+    Resume {
+        /// A job id, or a session id with --session
+        id: String,
+        prompt: String,
+        #[arg(long)]
+        session: bool,
+        #[arg(long)]
+        max_turns: Option<u32>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// List jobs
+    List {
+        #[arg(long)]
+        status: Option<Status>,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Stop a running job
+    Cancel { job_id: String },
+    /// Remove a finished job's worktree
+    Cleanup {
+        job_id: String,
+        #[arg(long)]
+        delete_branch: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print part of a run's raw output
+    Logs {
+        job_id: String,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long, value_enum, default_value = "stdout")]
+        stream: Stream,
+        #[arg(long)]
+        offset: Option<u64>,
+        #[arg(long, default_value_t = 8000)]
+        max_chars: usize,
+    },
+    /// Find Claude Code sessions on this machine
+    Discover {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        source: Option<Source>,
+        /// Include saved sessions without a live process
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Look at one session without touching it
+    Session { session_id: String },
+    /// Take over a session that was started elsewhere
+    Adopt {
+        session_id: String,
+        repo_path: PathBuf,
+        #[arg(long)]
+        working_directory: Option<PathBuf>,
+    },
+    /// Send a message to a session, or queue it
+    Send {
+        session_id: String,
+        prompt: String,
+        /// Keep the message until the session is free
+        #[arg(long)]
+        after_handoff: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Check the installation
+    Doctor,
+}
+
+/// Runs the command. `None` means there is nothing to print.
+pub fn run() -> Result<Option<Value>> {
+    let command = Cli::parse().command;
+    let config = Config::from_env()?;
+    if let Command::Worker { job_id, run_id } = &command {
+        return worker::run(&config, job_id, run_id).map(|()| None);
+    }
+    let service = Service::new(config)?;
+    let value = match command {
+        Command::Worker { .. } => return Ok(None),
+        Command::Serve => return mcp::serve(service).map(|()| None),
+        Command::Dispatch {
+            repo_path,
+            prompt,
+            base_ref,
+            branch,
+            no_worktree,
+            permission_mode,
+            max_turns,
+            model,
+            allowed_tools,
+            disallowed_tools,
+            idempotency_key,
+        } => service.dispatch(Dispatch {
+            repo_path,
+            prompt,
+            base_ref,
+            branch_name: branch,
+            use_worktree: !no_worktree,
+            permission_mode,
+            max_turns,
+            model,
+            allowed_tools,
+            disallowed_tools,
+            idempotency_key,
+        }),
+        Command::Status { job_id, diff, max_diff_chars } => {
+            service.status(GetStatus { job_id, include_diff: diff, max_diff_chars })
+        }
+        Command::Resume { id, prompt, session, max_turns, idempotency_key } => {
+            let (job_id, session_id) = if session { (None, Some(id)) } else { (Some(id), None) };
+            service.resume(Resume { job_id, session_id, prompt, max_turns, idempotency_key })
+        }
+        Command::List { status, repo, limit } => {
+            service.list(List { status_filter: status, repo_filter: repo, limit })
+        }
+        Command::Cancel { job_id } => service.cancel(Cancel { job_id }),
+        Command::Cleanup { job_id, delete_branch, force } => {
+            service.cleanup(Cleanup { job_id, delete_branch, force })
+        }
+        Command::Logs { job_id, run_id, stream, offset, max_chars } => {
+            service.logs(Logs { job_id, run_id, stream, offset, max_chars })
+        }
+        Command::Discover { repo, source, all, limit } => service.discover(Discover {
+            repo_path: repo,
+            source_filter: source,
+            include_inactive: all,
+            limit,
+        }),
+        Command::Session { session_id } => {
+            service.session_status(SessionStatus { session_id, include_summary: true })
+        }
+        Command::Adopt { session_id, repo_path, working_directory } => {
+            service.adopt(Adopt { session_id, repo_path, working_directory })
+        }
+        Command::Send { session_id, prompt, after_handoff, idempotency_key } => {
+            let delivery_mode = match after_handoff {
+                true => DeliveryMode::AfterHandoff,
+                false => DeliveryMode::Immediate,
+            };
+            service.send(Send { session_id, prompt, delivery_mode, idempotency_key })
+        }
+        Command::Doctor => service.doctor(),
+    }?;
+    Ok(Some(value))
+}

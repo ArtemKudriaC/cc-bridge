@@ -1,0 +1,42 @@
+#!/bin/sh
+# Stands in for `claude` in tests. The prompt, always the last argument, picks the behaviour.
+case "$1" in
+  --version) echo "0.0.0 (fake)"; exit 0 ;;
+  agents) if [ -f "$FAKE_AGENTS" ]; then cat "$FAKE_AGENTS"; else echo '[]'; fi; exit 0 ;;
+esac
+session="fake-session-$$"
+[ "$1" = "--resume" ] && session="$2"
+for prompt; do :; done
+[ -n "$FAKE_CALLS" ] && printf '%s|' "$PWD" "$@" >> "$FAKE_CALLS" && echo >> "$FAKE_CALLS"
+
+answer() {
+  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"num_turns":1,'
+  printf '"result":"%s","session_id":"%s","total_cost_usd":0.01}\n' "$1" "$session"
+}
+case "$prompt" in
+  sleep*) sleep 60; answer slept ;;
+  short*) sleep 1.5; answer "finished late" ;;
+  stubborn*)
+    # Ignores SIGTERM, and so does its child.
+    trap '' TERM
+    sleep 60 &
+    echo $! > child.pid
+    while :; do sleep 0.2; done ;;
+  child*)
+    # Dies politely but leaves a child behind that does not.
+    (trap '' TERM; echo ready > child.ready; while :; do sleep 0.2; done) &
+    echo $! > child.pid
+    sleep 60 ;;
+  crash*) kill -9 $$ ;;
+  garbage*) echo 'half a {"type":"res' ;;
+  fail*) echo "boom on stderr" >&2; exit 3 ;;
+  fork*) session="forked-session"; answer forked ;;
+  commit*)
+    echo committed > committed.txt && git add committed.txt
+    git -c user.name=t -c user.email=t@example.com commit -qm "add committed.txt"
+    echo staged > staged.txt && git add staged.txt
+    echo changed >> README.md
+    echo untracked > "new file.txt"
+    answer "made changes" ;;
+  *) answer "done: $prompt" ;;
+esac

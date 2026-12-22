@@ -1,0 +1,211 @@
+# cc-bridge
+
+A small local MCP server that lets an orchestrator (OpenAI Codex, Antigravity or Gemini CLI) run
+headless Claude Code sessions in the background, each in its own git worktree, then review the diff and
+send follow-ups.
+
+It only executes. It has no model of its own, no daemon, no network port, no terminal scraping. State is
+plain files in `~/.local/state/cc-bridge`.
+
+## Install
+
+Needs Rust 1.89 or newer, git, and [Claude Code](https://code.claude.com/docs) signed in.
+
+```bash
+cargo install --locked --git https://github.com/ArtemKudriaC/cc-bridge
+```
+
+```bash
+cc-bridge doctor
+```
+
+## Connect
+
+Use absolute paths: desktop apps do not read your shell's `PATH`. `CLAUDE_BIN` is the path printed by
+`command -v claude`.
+
+### OpenAI Codex
+
+`~/.codex/config.toml`, shared by the CLI and the ChatGPT desktop app:
+
+```toml
+[mcp_servers.cc-bridge]
+command = "/Users/you/.cargo/bin/cc-bridge"
+args = ["serve"]
+
+[mcp_servers.cc-bridge.env]
+CLAUDE_BIN = "/Users/you/.local/bin/claude"
+```
+
+Or: `codex mcp add cc-bridge --env CLAUDE_BIN=/path/to/claude -- /path/to/cc-bridge serve`
+
+`cleanup_task` is marked destructive, so Codex asks before it runs, and `codex exec` refuses it because
+nobody can answer. To allow it without asking:
+
+```toml
+[mcp_servers.cc-bridge.tools.cleanup_task]
+approval_mode = "approve"
+```
+
+### Antigravity CLI
+
+Google [replaced Gemini CLI with Antigravity CLI](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/)
+in 2026. Add the server with:
+
+```bash
+agy mcp add --env CLAUDE_BIN=/path/to/claude cc-bridge /path/to/cc-bridge serve
+```
+
+### Gemini CLI
+
+If you still use it, `~/.gemini/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "cc-bridge": {
+      "command": "/Users/you/.cargo/bin/cc-bridge",
+      "args": ["serve"],
+      "env": { "CLAUDE_BIN": "/Users/you/.local/bin/claude" }
+    }
+  }
+}
+```
+
+### Instructions for the orchestrator
+
+Copy [templates/ORCHESTRATOR.md](templates/ORCHESTRATOR.md) into the project's `AGENTS.md` (Codex,
+Antigravity) or `GEMINI.md` (Gemini CLI). It makes the model plan, delegate and review instead of editing
+code itself. For the way from an iPhone see [docs/chief.md](docs/chief.md).
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `dispatch_task` | Creates a worktree and a branch `cc/<job_id>`, starts Claude Code, returns at once |
+| `get_task_status` | Status, Claude's report, cost, and everything changed in git since the start |
+| `resume_task` | Follow-up in the same session and directory |
+| `list_tasks` | Jobs, newest first |
+| `cancel_task` | SIGTERM to the job's process group, SIGKILL after 3 s |
+| `cleanup_task` | Removes the worktree, optionally the branch |
+| `get_task_logs` | Part of a run's raw output |
+| `discover_sessions` | Claude Code sessions on this machine, whoever started them |
+| `get_session_status` | One session, read-only |
+| `adopt_session` | Takes over a session that is closed elsewhere, with its history |
+| `send_to_session` | Delivers a message to a free session, or queues it until the handoff |
+
+The same operations exist as commands (`cc-bridge --help`) and print JSON.
+
+## Sessions started elsewhere
+
+Claude Code documents no way for another program to send a message into a running local session, and two
+processes on one session would mix their writes in one transcript. So cc-bridge watches open sessions,
+and takes them over only after they are closed.
+
+| Session | Watch | Adopt | Resume | Message while running | Checked with the real Claude Code 2.1.354 |
+|---|---|---|---|---|---|
+| Started by cc-bridge | yes | not needed | yes | no, queued for the next run | full cycle, also through Codex |
+| Terminal, open | yes | after closing it | after adoption | no | not yet |
+| Claude Desktop, open | yes | after closing it | after adoption | no | watching only |
+| Background (`claude --bg`) | yes | after `claude stop <id>` | after adoption | no | not yet |
+| Saved, closed | yes | yes | yes | not applicable | not yet |
+| Cloud | no local list | no | no | not by cc-bridge; Claude Code has `claude -p --cloud <id>` | no |
+
+An open session gives `handoff_required` with the steps to close it. cc-bridge never closes it for you.
+It calls a session ended only if Claude Code lists no process for it, other processes are visible at all,
+and the transcript was quiet for 30 seconds. Any doubt is reported as `external_unknown` and blocks
+adoption. If you reopen a session after adoption, `resume_task` refuses until it is closed again.
+
+## Safety
+
+- Permission mode defaults to `acceptEdits`: files may be edited, other commands are refused unless you
+  pass `allowed_tools`. `bypassPermissions` is used only when passed explicitly. Your hooks, settings,
+  plugins, `CLAUDE.md` and managed policy apply as usual.
+- A worktree is separation, not a sandbox. Claude runs as you and can reach what you can reach.
+- `claude -p` does not ask whether you trust a folder. Dispatch only into repositories you trust.
+- Programs are started with argument arrays, never through a shell, and a prompt cannot turn into a flag.
+- Only worktrees and branches created by cc-bridge can be deleted. `force` skips the checks for
+  uncommitted and unmerged work, not the ownership check.
+- State is readable by you only. It holds your prompts and Claude's output in plain text, but no
+  credentials of its own. Previews of other sessions mask common credential formats; do not rely on it.
+- cc-bridge sends nothing anywhere. Claude Code itself uses your Claude account and its limits.
+
+## How it works
+
+`dispatch_task` starts `cc-bridge __worker`, a detached process that runs `claude -p`, waits, and writes
+the exit code and the parsed result to `meta.json`. It does not need the MCP server, so a job survives a
+restart of the client.
+
+```
+~/.local/state/cc-bridge/
+  jobs/<job_id>/meta.json                 the record: written to a temporary file, synced, renamed
+  jobs/<job_id>/runs/<run_id>/*.log       raw output of every run, never overwritten
+  worktrees/<job_id>/
+```
+
+The worker and Claude each hold a file lock while they live. The kernel releases it when they die, so a
+crash is noticed without a daemon. A process gets a signal only if its PID and start time both match.
+
+```
+starting -> running -> succeeded | failed
+starting | running -> cancelling -> cancelled
+succeeded | failed | cancelled -> starting (resume) | cleaned (cleanup)
+```
+
+| Variable | Meaning |
+|---|---|
+| `CLAUDE_BIN` | Claude Code binary, default `claude` |
+| `CC_BRIDGE_STATE_DIR` | State directory; otherwise `$XDG_STATE_HOME/cc-bridge` or `~/.local/state/cc-bridge` |
+| `CLAUDE_CONFIG_DIR` | Claude Code's own data directory, default `~/.claude` |
+
+Set them for the server and for your shell alike, or the two will see different jobs.
+
+## Limits
+
+- Cancelling reaches the job's process group. A program that moved to a group of its own survives.
+- If the worker itself is killed, Claude finishes and its output is kept, but the job counts as failed
+  because the exit code is unknown.
+- The first run reports its session id only at the end. A job cancelled before that cannot be resumed.
+- `total_cost_usd` is Claude Code's estimate and covers the whole conversation after a resume.
+- A new worktree has no ignored files such as `.env` or `node_modules`.
+- The transcript format of Claude Code is internal. If it changes, titles and previews may go missing;
+  the decision whether a session is free does not depend on them.
+- Built and used on macOS on Apple silicon. On Linux only the automated tests run.
+
+## Troubleshooting
+
+| Symptom | Reason and fix |
+|---|---|
+| `cannot start claude` | Set `CLAUDE_BIN` to an absolute path in the MCP configuration |
+| Claude reports refused tools | See `permission_denials` and pass them in `allowed_tools` |
+| Every session is `external_unknown` | cc-bridge runs in a sandbox that hides processes, see `cc-bridge doctor` |
+| `job_busy` | A run is in progress: wait or `cancel_task` |
+| `dirty_worktree`, `unmerged_commits` | Commit or merge the work, or pass `force` to drop it |
+| Claude says you are not signed in | Run `claude` once in a terminal. If you use an API key, add it to the server's `env` |
+
+## Remove
+
+```bash
+cc-bridge list
+```
+
+Clean up jobs you no longer need with `cc-bridge cleanup <job_id>`, then:
+
+```bash
+codex mcp remove cc-bridge
+```
+
+```bash
+cargo uninstall cc-bridge
+```
+
+Delete `~/.local/state/cc-bridge` last: it holds the worktrees with any work you have not merged.
+
+## Develop
+
+```bash
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --all-targets
+```
+
+The tests use a fake `claude` and need no account. `CC_BRIDGE_REAL_CLAUDE=1 tests/real_claude/smoke.sh`
+runs the real one in a throwaway project and uses a little of your quota.
