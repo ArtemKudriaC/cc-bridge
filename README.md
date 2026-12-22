@@ -106,7 +106,7 @@ because two processes on one session would mix their writes in one transcript.
 |---|---|---|---|---|---|
 | Started by cc-bridge | yes | not needed | yes | queued for the next run | full cycle, also through Codex; resume after a cancel |
 | Terminal, open | yes | after closing it | after adoption | yes | message idle and busy; adoption refused while open; closed with `/exit`, adopted and resumed with its context |
-| Claude Desktop, open | yes | after closing it | after adoption | yes | message idle, busy, and to three sessions at once |
+| Claude Desktop, open | yes | after closing it | after adoption | yes | message idle, busy, to three sessions at once, and from Chief on an iPhone |
 | Background (`claude --bg`) | yes | after `claude stop <id>` | after adoption | yes, not tried | adoption refused while open; stopped, adopted and resumed with its context |
 | Saved, closed (tested with `claude -p`) | yes | yes | yes | not applicable | refused while it ran, then adopted and resumed with its context |
 | Cloud | no local list | no | no | not by cc-bridge; Claude Code has `claude -p --cloud <id>` | no |
