@@ -362,6 +362,7 @@ impl Service {
     // ---- managed tasks ----
 
     pub fn dispatch(&self, req: Dispatch) -> Result<Value> {
+        self.check_mode(&req.permission_mode)?;
         claude::validate_prompt(&req.prompt)?;
         check_turns(req.max_turns)?;
         check_key(req.idempotency_key.as_ref())?;
@@ -598,9 +599,18 @@ impl Service {
         Ok(self.launched(&job, &run_id, false))
     }
 
+    fn check_mode(&self, mode: &str) -> Result<()> {
+        if self.config.refuse_bypass && mode == "bypassPermissions" {
+            let message = "this caller may not start a run with bypassPermissions";
+            return Err(Error::new("not_allowed", message));
+        }
+        Ok(())
+    }
+
     /// Two processes on one session would mix their writes in one transcript, so every doubt
     /// about a session that is not ours from the start blocks the run.
     fn check_resumable(&self, job: &Job) -> Result<()> {
+        self.check_mode(&job.runtime.permission_mode)?;
         if job.status.is_active() {
             let message =
                 format!("job {} is {:?}; wait or cancel it first", job.job_id, job.status);
@@ -1083,7 +1093,9 @@ impl Service {
     pub fn session_status(&self, req: SessionStatus) -> Result<Value> {
         state::check_id("session_id", &req.session_id)?;
         if req.wait_seconds > 0
-            && let Some(latest) = self.store.sent_to(&req.session_id)?.first()
+            // A broken record is reported below, next to what is known about the session.
+            && let Ok(sent) = self.store.sent_to(&req.session_id)
+            && let Some(latest) = sent.first()
         {
             latest.wait(&self.store, patience(req.wait_seconds))?;
         }

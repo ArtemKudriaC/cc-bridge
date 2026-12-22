@@ -11,6 +11,8 @@ pub struct Config {
     pub claude_bin: OsString,
     /// Where Claude Code keeps its data (`~/.claude` unless CLAUDE_CONFIG_DIR is set).
     pub claude_dir: PathBuf,
+    /// Set by a caller that must never reach `bypassPermissions`, not even through an old job.
+    pub refuse_bypass: bool,
     /// Test only: skip the check that other processes are visible to us.
     pub assume_visible: bool,
 }
@@ -41,6 +43,7 @@ impl Config {
             state_dir,
             claude_bin: var("CLAUDE_BIN").unwrap_or_else(|| "claude".into()),
             claude_dir,
+            refuse_bypass: var("CC_BRIDGE_REFUSE_BYPASS").is_some(),
             assume_visible: var("CC_BRIDGE_TEST_ASSUME_VISIBLE").is_some(),
         })
     }

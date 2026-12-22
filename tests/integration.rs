@@ -88,7 +88,9 @@ impl World {
     /// What really went out, as recipient and text.
     fn relayed(&self) -> Vec<Value> {
         let calls = fs::read_to_string(self.path("calls")).unwrap_or_default();
-        calls.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+        // The other lines are runs of a job.
+        let relayed = calls.lines().filter(|l| l.starts_with('{'));
+        relayed.map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
     fn agents(&self, list: Value) {
@@ -1106,20 +1108,37 @@ fn the_short_way_for_chief_keeps_the_rules() {
         &["adopt", "one", repo],
         &["send", "one", "hi"],
         &["send", "one", "say --idempotency-key k"],
-        &[
-            "dispatch",
-            repo,
-            "x",
-            "--idempotency-key",
-            "k",
-            "--permission-mode",
-            "bypassPermissions",
-        ],
-        &["dispatch", repo, "x", "--idempotency-key", "k", "--permission-mode=bypassPermissions"],
+        &["send", "one", "--", "--idempotency-key"],
+        &["dispatch", repo, "--", "--idempotency-key=k"],
+        &["dispatch", repo, "x", "--idempotency-key", "k", "--allow", "Bash"],
+        &["dispatch", repo, "x", "--idempotency-key", "k", "--no-worktree"],
         &[],
     ] {
         assert_eq!(run(refused, "").status.code(), Some(64), "{refused:?}");
     }
+    // Neither directly nor through a job that somebody else started this way.
+    let bypass = ["dispatch", repo, "x", "--permission-mode", "bypassPermissions"];
+    let direct = [&bypass[..], &["--idempotency-key", "k"]].concat();
+    assert!(!run(&direct, "").status.success());
+    let mut other = w.command();
+    let state = w.path("home/.local/state/cc-bridge");
+    let out = other.args(bypass).env("CC_BRIDGE_STATE_DIR", &state).output().unwrap();
+    let job: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let job = str_of(&job, "job_id");
+    let done = run(&["status", job, "--wait", "20"], "");
+    let done: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let session = str_of(&done, "session_id");
+    for again in [["resume", job], ["send", session]] {
+        let out = run(&[&again[..], &["more", "--idempotency-key", "k2"]].concat(), "");
+        let all = format!("{out:?}");
+        assert!(!out.status.success() && all.contains("not_allowed"), "{all}");
+    }
+    // Too long is refused, also when the cut falls on a space.
+    let long = format!("{} tail", "x".repeat(100_000));
+    let out = run(&["dispatch", repo, "-", "--idempotency-key", "long"], &long);
+    assert!(!out.status.success(), "{out:?}");
+
     let text = "It's \"quoted\" $(touch pwned) `id`\nand has two lines";
     // The key alone finds the state again, so it has to be the default directory.
     let out = run(&["send", "one", "-", "--idempotency-key", "k"], &format!("{text}\n"));

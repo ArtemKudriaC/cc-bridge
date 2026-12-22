@@ -170,7 +170,11 @@ fn text(argument: String) -> Result<String> {
     let mut text = String::new();
     // One byte more than allowed, so that a longer text is refused and not cut.
     std::io::stdin().take(MAX_PROMPT_BYTES as u64 + 1).read_to_string(&mut text)?;
-    Ok(text.trim_end().to_owned())
+    // Trimmed first, a cut text could look like one that just fits.
+    if text.len() <= MAX_PROMPT_BYTES {
+        text.truncate(text.trim_end().len());
+    }
+    Ok(text)
 }
 
 /// Runs the command. `None` means there is nothing to print.
