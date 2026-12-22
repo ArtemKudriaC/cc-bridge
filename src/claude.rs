@@ -11,6 +11,7 @@ pub const PERMISSION_MODES: [&str; 7] =
     ["acceptEdits", "auto", "default", "manual", "dontAsk", "plan", "bypassPermissions"];
 /// Linux limits a single argument to 128 KiB.
 pub const MAX_PROMPT_BYTES: usize = 100_000;
+const MAX_RESULT_CHARS: usize = 100_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Runtime {
@@ -69,17 +70,23 @@ pub fn validate_prompt(prompt: &str) -> Result<()> {
     Ok(())
 }
 
+pub enum Session<'a> {
+    /// We choose the id, so the session is known before Claude reports anything.
+    New(&'a str),
+    Resume(&'a str),
+}
+
 /// The prompt goes last, after `--`, so a prompt that starts with a dash cannot become a flag.
 pub fn args(
     runtime: &Runtime,
-    resume: Option<&str>,
+    session: Session,
     max_turns: Option<u32>,
     prompt: &str,
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec![];
-    if let Some(session_id) = resume {
-        args.extend(["--resume".into(), session_id.into()]);
-    }
+    let mut args: Vec<OsString> = match session {
+        Session::New(id) => vec!["--session-id".into(), id.into()],
+        Session::Resume(id) => vec!["--resume".into(), id.into()],
+    };
     args.extend(["-p", "--output-format", "json", "--permission-mode"].map(Into::into));
     args.push(runtime.permission_mode.as_str().into());
     if let Some(n) = max_turns {
@@ -163,7 +170,8 @@ pub fn parse(stdout: &str) -> std::result::Result<ClaudeResult, String> {
             .as_bool()
             .unwrap_or_else(|| subtype.as_deref().is_some_and(|s| s.starts_with("error"))),
         subtype,
-        result: string("result"),
+        // The log keeps the whole text; the record is read often and should stay small.
+        result: string("result").map(|r| truncate(&r, MAX_RESULT_CHARS).0),
         duration_ms: value["duration_ms"].as_u64(),
         num_turns: value["num_turns"].as_u64(),
         total_cost_usd: value["total_cost_usd"].as_f64(),
@@ -239,7 +247,7 @@ mod tests {
                 allowed_tools: vec!["Bash(git *)".into(), "Edit".into()],
                 ..Runtime::default()
             },
-            Some("sid"),
+            Session::Resume("sid"),
             Some(4),
             "--dangerously-skip-permissions",
         );

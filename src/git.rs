@@ -10,19 +10,23 @@ use crate::claude::truncate;
 use crate::error::{Error, Result, invalid};
 use crate::process;
 
+/// Set by git for its hooks. A caller that runs inside one would point us, or Claude, at the wrong
+/// repository.
+pub const HOOK_VARIABLES: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
 fn command(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new("git");
     c.current_dir(dir).args(args);
-    // A caller that itself runs inside a git hook would point us at the wrong repository.
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-    ] {
+    for name in HOOK_VARIABLES {
         c.env_remove(name);
     }
     // Without this, even `git status` rewrites the index.
@@ -30,14 +34,22 @@ fn command(dir: &Path, args: &[&str]) -> Command {
     c
 }
 
-fn output(mut c: Command) -> Result<String> {
+fn run(mut c: Command) -> Result<process::Output> {
     let out = process::run(&mut c, Duration::from_secs(300))?;
     if out.success {
-        return Ok(out.stdout);
+        return Ok(out);
     }
     let what = c.get_args().next().unwrap_or_default().to_string_lossy();
     let why = truncate(out.stderr.trim(), 1000).0;
     Err(Error::new("git_failed", format!("git {what}: {why}")))
+}
+
+fn output(c: Command) -> Result<String> {
+    let out = run(c)?;
+    match out.truncated {
+        true => Err(Error::new("git_failed", "git printed too much to handle")),
+        false => Ok(out.stdout),
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -77,6 +89,10 @@ pub fn check_new_branch(repo: &Path, name: &str) -> Result<()> {
         return Err(Error::new("branch_exists", format!("branch {name} already exists")));
     }
     Ok(())
+}
+
+pub fn branch_tip(repo: &Path, name: &str) -> Option<String> {
+    resolve_commit(repo, &format!("refs/heads/{name}")).ok()
 }
 
 fn branch_exists(repo: &Path, name: &str) -> bool {
@@ -195,11 +211,15 @@ pub fn report(
             let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
             args.extend(extra);
             args.extend([base, "--"]);
-            output(with_scratch(&args))
+            run(with_scratch(&args))
         };
-        let diff_stat = diff(&["--stat=120"])?;
-        // ponytail: the whole diff is read into memory before it is cut.
-        let full = max_diff_chars.map(|max| diff(&[]).map(|d| share(&d, max)));
+        let diff_stat = diff(&["--stat=120"])?.stdout;
+        let full = max_diff_chars.map(|max| {
+            diff(&[]).map(|out| {
+                let (text, cut) = share(&out.stdout, max);
+                (text, cut || out.truncated)
+            })
+        });
         let (diff, diff_truncated) = full.transpose()?.unzip();
         let range = format!("{base}..HEAD");
         Ok(Report {

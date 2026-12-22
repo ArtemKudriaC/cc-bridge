@@ -764,12 +764,9 @@ fn discovery_includes_our_own_sessions() {
     let job = s.dispatch(&w.repo, "sleep");
     let id = str_of(&job, "job_id");
     s.wait(id, "running");
-    // During the first run only the worktree tells whose session it is.
-    let tree = Path::new(str_of(&job, "worktree_path"));
-    w.session("first-session", tree, "sdk-cli");
-    w.agents(
-        json!([{"sessionId": "first-session", "kind": "interactive", "pid": 1, "status": "busy"}]),
-    );
+    let session = str_of(&job, "session_id");
+    w.session(session, Path::new(str_of(&job, "worktree_path")), "sdk-cli");
+    w.agents(json!([{"sessionId": session, "kind": "interactive", "pid": 1, "status": "busy"}]));
     let found = s.call("discover_sessions", json!({"repo_path": w.repo}));
     let row = &found["sessions"][0];
     assert_eq!((&row["job_id"], &row["managed_by_bridge"]), (&json!(id), &json!(true)), "{found}");
@@ -782,6 +779,204 @@ fn discovery_includes_our_own_sessions() {
     let done = s.wait(str_of(&job, "job_id"), "succeeded");
     w.session(str_of(&done, "session_id"), Path::new(str_of(&job, "worktree_path")), "sdk-cli");
     let found = s.call("discover_sessions", json!({"repo_path": w.repo, "include_inactive": true}));
-    assert_eq!(found["sessions"].as_array().unwrap().len(), 1, "{found}");
-    assert_eq!(found["sessions"][0]["capabilities"], json!(["monitor", "resume"]));
+    // The cancelled job left a session as well, and both can be continued.
+    let rows = found["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{found}");
+    assert_eq!(rows[0]["job_id"], job["job_id"]);
+    assert!(rows.iter().all(|r| r["capabilities"] == json!(["monitor", "resume"])), "{found}");
+}
+
+#[test]
+fn a_later_branch_of_the_same_name_is_not_deleted() {
+    let w = World::new();
+    let mut s = w.server();
+    let args = json!({"repo_path": w.repo, "prompt": "hi", "branch_name": "feature"});
+    // Once the job deleted its branch, a new one of that name is not its business.
+    let job = s.call("dispatch_task", args.clone());
+    let id = str_of(&job, "job_id");
+    s.wait(id, "succeeded");
+    s.call("cleanup_task", json!({"job_id": id, "delete_branch": true}));
+    git(&w.repo, &["branch", "feature"]);
+    let again = json!({"job_id": id, "delete_branch": true, "force": true});
+    assert_eq!(s.error("cleanup_task", again), "not_owned");
+    git(&w.repo, &["branch", "-D", "feature"]);
+
+    // The job kept its branch, and the user went on with it.
+    let job = s.call("dispatch_task", args);
+    let id = str_of(&job, "job_id");
+    s.wait(id, "succeeded");
+    s.call("cleanup_task", json!({"job_id": id}));
+    git(&w.repo, &["checkout", "-q", "feature"]);
+    git(&w.repo, &["commit", "-q", "--allow-empty", "-m", "user work"]);
+    git(&w.repo, &["checkout", "-q", "main"]);
+    let again = json!({"job_id": id, "delete_branch": true, "force": true});
+    assert_eq!(s.error("cleanup_task", again), "not_owned");
+    assert!(git(&w.repo, &["branch"]).contains("feature"));
+}
+
+#[test]
+fn a_failed_start_is_rolled_back() {
+    let w = World::new();
+    let hook = w.repo.join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut s = w.server();
+    assert_eq!(
+        s.error("dispatch_task", json!({"repo_path": w.repo, "prompt": "hi"})),
+        "git_failed"
+    );
+    assert_eq!(git(&w.repo, &["branch", "--format=%(refname:short)"]), "main");
+    assert_eq!(git(&w.repo, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(fs::read_dir(w.path("state/jobs")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_worktree_in_use_is_not_removed() {
+    let w = World::new();
+    let mut s = w.server();
+    let first = s.dispatch(&w.repo, "hi");
+    let id = str_of(&first, "job_id");
+    s.wait(id, "succeeded");
+    let tree = Path::new(str_of(&first, "worktree_path"));
+    let cleanup = json!({"job_id": id, "force": true});
+
+    let second = s.call(
+        "dispatch_task",
+        json!({"repo_path": tree, "prompt": "sleep", "use_worktree": false}),
+    );
+    assert_eq!(s.error("cleanup_task", cleanup.clone()), "worktree_in_use");
+    s.wait(str_of(&second, "job_id"), "running");
+    s.call("cancel_task", json!({"job_id": second["job_id"]}));
+
+    // Somebody opened a terminal session there.
+    w.agents(json!([{"sessionId": "someone-else", "kind": "interactive", "pid": 1, "status": "idle", "cwd": tree}]));
+    assert_eq!(s.error("cleanup_task", cleanup.clone()), "worktree_in_use");
+    assert!(tree.exists());
+    w.agents(json!([]));
+    s.call("cleanup_task", cleanup);
+    assert!(!tree.exists());
+}
+
+#[test]
+fn a_worktree_removed_by_hand_can_still_be_cleaned_up() {
+    let w = World::new();
+    let mut s = w.server();
+    let job = s.dispatch(&w.repo, "hi");
+    let id = str_of(&job, "job_id");
+    s.wait(id, "succeeded");
+    fs::remove_dir_all(str_of(&job, "worktree_path")).unwrap();
+    s.call("cleanup_task", json!({"job_id": id, "delete_branch": true}));
+    assert_eq!(git(&w.repo, &["branch", "--format=%(refname:short)"]), "main");
+    assert_eq!(git(&w.repo, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn a_running_job_owns_its_session_from_the_start() {
+    let w = World::new();
+    let mut s = w.server();
+    let job = s.dispatch(&w.repo, "short");
+    let id = str_of(&job, "job_id");
+    let session = str_of(&job, "session_id");
+    w.session(session, Path::new(str_of(&job, "worktree_path")), "sdk-cli");
+    let args = json!({"session_id": session, "repo_path": w.repo});
+    assert_eq!(s.call("adopt_session", args)["outcome"], "already_managed");
+    let message =
+        json!({"session_id": session, "prompt": "and this", "delivery_mode": "after_handoff"});
+    let queued = s.call("send_to_session", message.clone());
+    assert_eq!((&queued["status"], &queued["job_id"]), (&json!("queued"), &json!(id)));
+    let now = json!({"session_id": session, "prompt": "now", "delivery_mode": "immediate"});
+    assert_eq!(s.call("send_to_session", now)["status"], "unsupported");
+    assert_eq!(s.call("list_tasks", json!({}))["total"], 1);
+    s.wait(id, "succeeded");
+    assert!(s.call("send_to_session", message)["run_id"].is_string());
+    assert_eq!(s.wait(id, "succeeded")["run"]["result"], "done: and this");
+}
+
+#[test]
+fn a_cancelled_first_run_can_be_continued() {
+    let w = World::new();
+    let mut s = w.server();
+    let job = s.dispatch(&w.repo, "sleep");
+    let id = str_of(&job, "job_id");
+    s.wait(id, "running");
+    s.call("cancel_task", json!({"job_id": id}));
+    // Claude saved nothing: there is no session to go on with.
+    assert_eq!(s.error("resume_task", json!({"job_id": id, "prompt": "x"})), "no_session");
+    w.session(str_of(&job, "session_id"), Path::new(str_of(&job, "worktree_path")), "sdk-cli");
+    let resumed = s.call("resume_task", json!({"job_id": id, "prompt": "go on"}));
+    assert_eq!(resumed["session_id"], job["session_id"]);
+    assert_eq!(s.wait(id, "succeeded")["run"]["result"], "done: go on");
+}
+
+#[test]
+fn an_adopted_session_that_was_reopened_and_closed_resumes() {
+    let w = World::new();
+    w.session("reopened-session", &w.repo, "cli");
+    let mut s = w.server();
+    let job =
+        s.call("adopt_session", json!({"session_id": "reopened-session", "repo_path": w.repo}));
+    let id = str_of(&job, "job_id");
+    w.agents(json!([{"sessionId": "reopened-session", "kind": "interactive", "pid": 1, "status": "busy"}]));
+    assert_eq!(s.call("get_task_status", json!({"job_id": id}))["status"], "external_active");
+    assert_eq!(s.error("resume_task", json!({"job_id": id, "prompt": "x"})), "handoff_required");
+    w.agents(json!([]));
+    s.call("resume_task", json!({"job_id": id, "prompt": "go on"}));
+    s.wait(id, "succeeded");
+}
+
+#[test]
+fn too_many_waiting_messages_are_refused_before_they_are_stored() {
+    let w = World::new();
+    w.session("busy-session", &w.repo, "cli");
+    w.agents(
+        json!([{"sessionId": "busy-session", "kind": "interactive", "pid": 1, "status": "busy"}]),
+    );
+    let mut s = w.server();
+    let send = |c: &str| json!({"session_id": "busy-session", "prompt": c.repeat(60_000), "delivery_mode": "after_handoff"});
+    s.call("send_to_session", send("a"));
+    assert_eq!(s.error("send_to_session", send("b")), "queue_full");
+    w.agents(json!([]));
+    let job = s.call("adopt_session", json!({"session_id": "busy-session", "repo_path": w.repo}));
+    assert_eq!(job["queued_messages"], 1);
+    s.call("send_to_session", send("a"));
+    s.wait(str_of(&job, "job_id"), "succeeded");
+}
+
+#[test]
+fn claude_does_not_inherit_a_callers_git_directory() {
+    let w = World::new();
+    new_repo(&w.path("caller"));
+    let mut command = w.command();
+    command.env("GIT_DIR", w.path("caller/.git"));
+    let mut s = Server::start(command);
+    let job = s.dispatch(&w.repo, "env");
+    assert_eq!(s.wait(str_of(&job, "job_id"), "succeeded")["run"]["result"], "GIT_DIR=");
+}
+
+#[test]
+fn cancel_always_hits_the_run_it_marked() {
+    let w = World::new();
+    let mut s = w.server();
+    let mut other = w.server();
+    let job = s.dispatch(&w.repo, "hello");
+    let id = str_of(&job, "job_id");
+    s.wait(id, "succeeded");
+    for _ in 0..8 {
+        // The cancel meets the new run at an arbitrary point of its start.
+        s.send(
+            "tools/call",
+            json!({"name": "resume_task", "arguments": {"job_id": id, "prompt": "sleep"}}),
+        );
+        let cancelled = loop {
+            match other.try_call("cancel_task", json!({"job_id": id})) {
+                Ok(v) => break v,
+                Err(e) => assert_eq!(e["error"]["code"], "not_running"),
+            }
+        };
+        assert_eq!(cancelled["status"], "cancelled");
+        let started = Server::unpack(&s.read()).unwrap();
+        assert_eq!(started["run_id"], cancelled["run_id"]);
+        assert_eq!(s.call("get_task_status", json!({"job_id": id}))["status"], "cancelled");
+    }
 }

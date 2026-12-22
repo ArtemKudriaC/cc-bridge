@@ -46,7 +46,9 @@ impl Live {
             (Some(_), _, _) => Some(Status::ExternalUnknown),
             // The supervisor restarts these by itself.
             (None, _, Some("working" | "blocked")) => Some(Status::ExternalActive),
-            (None, _, _) => None,
+            (None, _, Some("done" | "failed" | "stopped")) => None,
+            // A state or format this version does not know.
+            (None, _, _) => Some(Status::ExternalUnknown),
         }
     }
 
@@ -295,16 +297,26 @@ pub fn combine(
         let ours = ours_until.is_some_and(|until| at <= until + Duration::from_secs(5));
         !ours && at + QUIET > Utc::now()
     });
+    // A running session that hides its id could be this one.
+    let anonymous = snapshot.sessions.iter().any(|s| {
+        s.session_id.is_none()
+            && s.is_live()
+            && (s.cwd.is_none() || t.cwd.is_none() || s.cwd == t.cwd)
+    });
     let (observed_status, reason) = match (live.and_then(Live::observed), &snapshot.blind) {
         (Some(status), _) => {
             let reason = match status {
                 Status::ExternalActive => "Claude Code lists it as working or waiting",
                 Status::ExternalIdle => "its process is still open, between turns",
-                _ => "its process is open, but Claude Code reports no status for it",
+                _ => "Claude Code lists it without a status that cc-bridge knows",
             };
             (status, reason.to_owned())
         }
         (None, Some(blind)) => (Status::ExternalUnknown, blind.clone()),
+        (None, None) if anonymous => {
+            let reason = "a session without an id runs in the same directory";
+            (Status::ExternalUnknown, reason.to_owned())
+        }
         (None, None) if transcript.is_none() => {
             let reason = "there is no saved transcript to continue from";
             (Status::ExternalUnknown, reason.to_owned())
@@ -450,6 +462,8 @@ mod tests {
             (json!({"kind":"interactive","pid":5}), Status::ExternalUnknown),
             (json!({"kind":"background","state":"blocked"}), Status::ExternalActive),
             (json!({"kind":"background","state":"stopped"}), Status::ExternalEnded),
+            (json!({"kind":"background","state":"queued"}), Status::ExternalUnknown),
+            (json!({"renamed":"everything"}), Status::ExternalUnknown),
         ] {
             let l = live(entry.clone());
             let o = combine(&snapshot(None), "s", Some(&l), quiet_transcript(3600), None);
@@ -466,6 +480,10 @@ mod tests {
         assert_eq!(status(&blind, quiet_transcript(99_999), None), Status::ExternalUnknown);
         assert_eq!(status(&snapshot(None), quiet_transcript(1), None), Status::ExternalUnknown);
         assert_eq!(status(&snapshot(None), None, None), Status::ExternalUnknown);
+        // Neither does a list whose entries we cannot match.
+        let anonymous =
+            Snapshot { sessions: vec![live(json!({"id_": "s", "pid": 4}))], blind: None };
+        assert_eq!(status(&anonymous, quiet_transcript(3600), None), Status::ExternalUnknown);
         // Unless the recent write was our own.
         let ours = Some(Utc::now());
         assert_eq!(status(&snapshot(None), quiet_transcript(1), ours), Status::ExternalEnded);

@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, killpg};
@@ -24,29 +25,24 @@ impl ProcessIdentity {
         Self { pid, start_time: start_time(pid) }
     }
 
-    /// True while the group led by this process still has members and is provably ours.
-    ///
-    /// If the PID now belongs to a process with another start time, the original group is gone.
-    /// If the leader is gone but the group exists, it is still ours: the kernel does not hand out
-    /// a PID that is in use as a process-group id.
-    pub fn group_is_ours(&self) -> bool {
-        if self.pid <= 1 || self.start_time.is_none() {
-            return false;
-        }
-        match start_time(self.pid) {
-            Some(now) => Some(now) == self.start_time,
-            None => killpg(Pid::from_raw(self.pid), None).is_ok(),
-        }
+    /// The very process that was recorded, not a later one with the same PID.
+    pub fn is_alive(&self) -> bool {
+        self.pid > 1 && self.start_time.is_some() && start_time(self.pid) == self.start_time
     }
 
-    /// Signals the group, or does nothing and returns false when it is not ours any more.
-    pub fn signal_group(&self, signal: Signal) -> Result<bool> {
-        if !self.group_is_ours() {
-            return Ok(false);
-        }
+    /// Whether the group outlived its leader. Only meaningful for a caller that has just seen
+    /// `is_alive`: while a group exists, the kernel does not hand out its id again.
+    pub fn group_exists(&self) -> bool {
+        self.is_alive()
+            || (self.pid > 1
+                && start_time(self.pid).is_none()
+                && killpg(Pid::from_raw(self.pid), None).is_ok())
+    }
+
+    /// The caller must have seen `is_alive` in the same operation.
+    pub fn signal_group(&self, signal: Signal) -> Result<()> {
         match killpg(Pid::from_raw(self.pid), signal) {
-            Ok(()) => Ok(true),
-            Err(nix::errno::Errno::ESRCH) => Ok(false),
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
             Err(e) => Err(Error::new(
                 "signal_failed",
                 format!("cannot send {signal} to process group {}: {e}", self.pid),
@@ -100,10 +96,52 @@ pub fn others_visible() -> bool {
     }
 }
 
+/// More output than this is dropped while the command runs on.
+const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+
 pub struct Output {
     pub success: bool,
     pub stdout: String,
     pub stderr: String,
+    pub truncated: bool,
+}
+
+/// Collects a pipe in the background, up to the limit.
+struct Collector {
+    bytes: Arc<Mutex<(Vec<u8>, bool)>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Collector {
+    fn start(pipe: Option<impl Read + Send + 'static>) -> Self {
+        let bytes = Arc::new(Mutex::new((vec![], false)));
+        let (finished, done) = mpsc::channel();
+        let shared = bytes.clone();
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 64 * 1024];
+            let mut pipe = pipe;
+            while let Some(n) = pipe.as_mut().and_then(|p| p.read(&mut buffer).ok()) {
+                if n == 0 {
+                    break;
+                }
+                let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let room = MAX_OUTPUT_BYTES - held.0.len();
+                held.1 |= n > room;
+                held.0.extend(&buffer[..n.min(room)]);
+            }
+            let _ = finished.send(());
+        });
+        Self { bytes, done }
+    }
+
+    /// A background process started by the command may keep the pipe open for ever, so this only
+    /// waits a moment after the command itself has ended.
+    fn finish(self) -> (String, bool) {
+        let _ = self.done.recv_timeout(Duration::from_secs(2));
+        let mut held = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = std::mem::take(&mut held.0);
+        (String::from_utf8_lossy(&bytes).into_owned(), held.1)
+    }
 }
 
 /// Runs a command with no stdin and a deadline, and captures its output.
@@ -115,17 +153,8 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::new("spawn_failed", format!("cannot run `{name}`: {e}")))?;
-    let read = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
-    };
-    let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
-    let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let stdout = Collector::start(child.stdout.take());
+    let stderr = Collector::start(child.stderr.take());
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -141,11 +170,8 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    Ok(Output {
-        success: status.success(),
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
-    })
+    let (stdout, truncated) = stdout.finish();
+    Ok(Output { success: status.success(), stdout, stderr: stderr.finish().0, truncated })
 }
 
 #[cfg(test)]
@@ -154,28 +180,51 @@ mod tests {
     use std::os::unix::process::CommandExt;
 
     #[test]
-    fn a_reused_pid_is_never_signalled() {
+    fn a_reused_pid_is_not_mistaken_for_ours() {
         let mut child = Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
         let real = ProcessIdentity::of(child.id());
-        assert!(real.start_time.is_some());
-        assert!(real.group_is_ours());
+        assert!(real.is_alive() && real.group_exists());
 
         // Same PID, other start time: what a reused PID looks like.
         let stale = ProcessIdentity { start_time: real.start_time.map(|t| t - 1), ..real.clone() };
-        assert!(!stale.group_is_ours());
-        assert!(!stale.signal_group(Signal::SIGKILL).unwrap());
-        assert!(child.try_wait().unwrap().is_none(), "must still be running");
+        assert!(!stale.is_alive() && !stale.group_exists());
 
-        assert!(real.signal_group(Signal::SIGKILL).unwrap());
+        real.signal_group(Signal::SIGKILL).unwrap();
         child.wait().unwrap();
-        assert!(!real.group_is_ours());
+        assert!(!real.is_alive() && !real.group_exists());
+    }
+
+    #[test]
+    fn a_group_without_its_leader_is_not_proof_of_life() {
+        // The shell exits at once and leaves a child in its group.
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 30 & sleep 0.3"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let leader = ProcessIdentity::of(child.id());
+        child.wait().unwrap();
+        assert!(leader.group_exists());
+        assert!(!leader.is_alive());
+        leader.signal_group(Signal::SIGKILL).unwrap();
     }
 
     #[test]
     fn dangerous_or_unidentified_pids_are_refused() {
         for (pid, start_time) in [(0, Some(1)), (1, Some(1)), (-1, Some(1)), (99_999_999, None)] {
-            assert!(!ProcessIdentity { pid, start_time }.group_is_ours());
+            let identity = ProcessIdentity { pid, start_time };
+            assert!(!identity.is_alive() && !identity.group_exists());
         }
+    }
+
+    #[test]
+    fn output_is_bounded_and_a_background_child_does_not_block() {
+        let started = Instant::now();
+        let script = "head -c 40000000 /dev/zero; sleep 30 &";
+        let out = run(Command::new("sh").args(["-c", script]), Duration::from_secs(20)).unwrap();
+        assert!(out.success && out.truncated);
+        assert_eq!(out.stdout.len(), MAX_OUTPUT_BYTES);
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[test]

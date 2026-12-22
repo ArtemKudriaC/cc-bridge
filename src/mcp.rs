@@ -316,7 +316,8 @@ pub fn tools() -> Vec<Value> {
             "cleanup_task",
             "destroy",
             "Remove the worktree of a finished task. Refuses to lose uncommitted or unmerged work \
-             unless forced. Never touches worktrees or branches cc-bridge did not create.",
+             unless forced; files ignored by git are deleted without a warning. Never touches \
+             worktrees or branches cc-bridge did not create.",
             &["job_id"],
             json!({
                 "job_id": job_id(),

@@ -5,7 +5,7 @@ case "$1" in
   agents) if [ -f "$FAKE_AGENTS" ]; then cat "$FAKE_AGENTS"; else echo '[]'; fi; exit 0 ;;
 esac
 session="fake-session-$$"
-[ "$1" = "--resume" ] && session="$2"
+case "$1" in --resume | --session-id) session="$2" ;; esac
 for prompt; do :; done
 [ -n "$FAKE_CALLS" ] && printf '%s|' "$PWD" "$@" >> "$FAKE_CALLS" && echo >> "$FAKE_CALLS"
 
@@ -38,5 +38,6 @@ case "$prompt" in
     echo changed >> README.md
     echo untracked > "new file.txt"
     answer "made changes" ;;
+  env*) answer "GIT_DIR=$GIT_DIR" ;;
   *) answer "done: $prompt" ;;
 esac

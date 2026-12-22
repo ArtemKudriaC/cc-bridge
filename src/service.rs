@@ -212,9 +212,15 @@ impl Service {
     // ---- lifecycle ----
 
     /// Whether anything of the active run is alive: its worker, or Claude without its worker.
+    ///
+    /// Something Claude left behind may hold its stdout for ever, so without the worker the lock
+    /// only counts while Claude itself lives, or while nobody recorded which process Claude is.
     fn is_alive(&self, job: &Job) -> Result<bool> {
+        let claude_lives = |r: &Run| {
+            state::is_locked(&r.stdout_path) && r.claude.as_ref().is_none_or(|c| c.is_alive())
+        };
         Ok(state::is_locked(&self.store.worker_lock(&job.job_id)?)
-            || job.active_run().is_some_and(|r| state::is_locked(&r.stdout_path)))
+            || job.active_run().is_some_and(claude_lives))
     }
 
     /// Loads a job and, if its processes died without a word, records that.
@@ -247,14 +253,20 @@ impl Service {
         self.store.save(job)
     }
 
-    /// Adds a run and starts its worker. The caller holds the job lock.
+    /// Adds a run and starts its worker. With `deliver`, the run carries all waiting messages.
+    /// The caller holds the index lock and the job lock.
     fn launch(
         &self,
         job: &mut Job,
         prompt: String,
         max_turns: Option<u32>,
         idempotency_key: Option<String>,
+        deliver: bool,
     ) -> Result<String> {
+        if job.status.is_external() {
+            // The recorded state can be older than the check the caller has just made.
+            job.set_status(Status::ExternalEnded)?;
+        }
         // The previous worker may still be on its last lines after it saved the result.
         let lock_path = self.store.worker_lock(&job.job_id)?;
         let worker_lock = state::lock(&lock_path, Duration::from_secs(3))?;
@@ -266,7 +278,11 @@ impl Service {
             prompt,
             max_turns,
             idempotency_key,
-            resumed_session_id: job.session_id.clone(),
+            // A session exists from the first run on, and in an adopted job from the start.
+            resumed_session_id: job
+                .session_id
+                .clone()
+                .filter(|_| !job.runs.is_empty() || job.ownership != Ownership::Managed),
             started_at: Utc::now(),
             finished_at: None,
             outcome: None,
@@ -280,6 +296,10 @@ impl Service {
             stderr_path: dir.join("stderr.log"),
         };
         job.start_run(run.clone())?;
+        for message in job.messages.iter_mut().filter(|m| deliver && m.run_id.is_none()) {
+            message.run_id = Some(run_id.clone());
+        }
+        // Saved before the start: a crash in between must not deliver a message twice.
         self.store.save(job)?;
         match worker::spawn(&self.store, job, &run, worker_lock) {
             Ok(identity) => {
@@ -339,24 +359,20 @@ impl Service {
                 "max_turns": req.max_turns, "runtime": runtime,
             }),
         });
-        // Held until the new job is on disk, so that two equal requests cannot both miss it.
-        let _index = match &idempotency {
-            Some(wanted) => {
-                let guard = self.store.lock_index()?;
-                let same_key =
-                    |j: &&Job| j.idempotency.as_ref().is_some_and(|i| i.key == wanted.key);
-                if let Some(job) = self.store.all()?.iter().find(same_key) {
-                    if job.idempotency.as_ref().map(|i| &i.request) != Some(&wanted.request) {
-                        return Err(conflict(&wanted.key, &job.job_id));
-                    }
-                    let job = self.refresh(&job.job_id)?;
-                    let first = job.runs.first().map_or("", |r| &r.run_id);
-                    return Ok(self.launched(&job, first, true));
+        // Taken by everything that starts Claude and by cleanup, so that two equal requests cannot
+        // both miss each other and no worktree is removed under a job that is about to start in it.
+        let _index = self.store.lock_index()?;
+        if let Some(wanted) = &idempotency {
+            let same_key = |j: &&Job| j.idempotency.as_ref().is_some_and(|i| i.key == wanted.key);
+            if let Some(job) = self.store.all()?.iter().find(same_key) {
+                if job.idempotency.as_ref().map(|i| &i.request) != Some(&wanted.request) {
+                    return Err(conflict(&wanted.key, &job.job_id));
                 }
-                Some(guard)
+                let job = self.refresh(&job.job_id)?;
+                let first = job.runs.first().map_or("", |r| &r.run_id);
+                return Ok(self.launched(&job, first, true));
             }
-            None => None,
-        };
+        }
 
         let base_commit = git::resolve_commit(&repo, &req.base_ref)?;
         if let Some(name) = &req.branch_name {
@@ -382,8 +398,9 @@ impl Service {
             owns_worktree: req.use_worktree,
             branch_name: branch_name.clone(),
             owns_branch: req.use_worktree,
+            branch_tip: None,
             base_commit: Some(base_commit.clone()),
-            session_id: None,
+            session_id: Some(state::new_uuid()?),
             session_lineage: vec![],
             status: Status::Starting,
             created_at: now,
@@ -399,16 +416,17 @@ impl Service {
             if let (true, Some(branch)) = (req.use_worktree, &branch_name) {
                 git::add_worktree(&repo, &worktree_path, branch, &base_commit)?;
             }
-            self.launch(&mut job, req.prompt, req.max_turns, None)
+            self.launch(&mut job, req.prompt, req.max_turns, None, false)
         })();
         match started {
             Ok(run_id) => Ok(self.launched(&job, &run_id, false)),
             Err(e) => {
-                // Nothing has run yet, so everything created above can go.
-                if let (true, Some(branch)) = (req.use_worktree, &branch_name) {
+                // Nothing has run yet. The branch is ours only if our worktree is on it; git may
+                // have refused because somebody else had just created it.
+                if req.use_worktree && worktree_path.is_dir() {
+                    let ours = git::current_branch(&worktree_path) == branch_name;
                     let _ = git::remove_worktree(&repo, &worktree_path, true);
-                    let tip = git::resolve_commit(&repo, &format!("refs/heads/{branch}"));
-                    if tip.is_ok_and(|tip| tip == base_commit) {
+                    if let (true, Some(branch)) = (ours, &branch_name) {
                         let _ = git::delete_branch(&repo, branch);
                     }
                 }
@@ -517,6 +535,7 @@ impl Service {
         claude::validate_prompt(&req.prompt)?;
         check_turns(req.max_turns)?;
         check_key(req.idempotency_key.as_ref())?;
+        let _index = self.store.lock_index()?;
         let job_id = match (req.job_id, req.session_id) {
             (Some(job_id), None) => job_id,
             (None, Some(session_id)) => match self.job_for_session(&session_id)? {
@@ -543,7 +562,8 @@ impl Service {
             }
         }
         self.check_resumable(&job)?;
-        let run_id = self.launch(&mut job, req.prompt, req.max_turns, req.idempotency_key)?;
+        let run_id =
+            self.launch(&mut job, req.prompt, req.max_turns, req.idempotency_key, false)?;
         Ok(self.launched(&job, &run_id, false))
     }
 
@@ -558,10 +578,11 @@ impl Service {
         if job.status == Status::Cleaned {
             return Err(Error::new("invalid_state", "the job was cleaned up, dispatch a new one"));
         }
-        let Some(session_id) = &job.session_id else {
-            let message = "Claude never reported a session id for this job, dispatch a new one";
-            return Err(Error::new("no_session", message));
+        let no_session = || {
+            let message = "Claude never saved a session for this job, dispatch a new one";
+            Error::new("no_session", message)
         };
+        let session_id = job.session_id.as_ref().ok_or_else(no_session)?;
         if !job.worktree_path.is_dir() {
             let message = format!("{} does not exist any more", job.worktree_path.display());
             return Err(Error::new("directory_missing", message));
@@ -573,8 +594,14 @@ impl Service {
             (Ownership::Managed, Ok(o)) => {
                 matches!(o.observed_status, Status::ExternalActive | Status::ExternalIdle)
             }
-            // Our own session with nothing contradicting it.
-            (Ownership::Managed, Err(_)) => false,
+            (Ownership::Managed, Err(e)) => {
+                // We chose the id. Without an answer or a transcript Claude never used it.
+                let answered = job.runs.iter().any(|r| r.claude_result.session_id.is_some());
+                if e.code == "session_not_found" && !answered {
+                    return Err(no_session());
+                }
+                false
+            }
             (Ownership::Adopted, Ok(o)) => !o.ended(),
             (Ownership::External, _) | (Ownership::Adopted, Err(_)) => true,
         };
@@ -628,7 +655,7 @@ impl Service {
             let message = "cc-bridge does not own this session's process and will not signal it";
             return Err(Error::new("not_owned", message));
         }
-        {
+        let run_id = {
             let _guard = self.store.lock_job(&req.job_id)?;
             let mut job = self.store.load(&req.job_id)?;
             if !job.status.is_active() {
@@ -638,16 +665,16 @@ impl Service {
             // From here on no result of this run can end in anything but `cancelled`.
             job.set_status(Status::Cancelling)?;
             self.store.save(&job)?;
-        }
-        let run_id = job.active_run_id.clone().unwrap_or_default();
-        // The worker may have recorded Claude's PID just before we changed the status.
-        let claude = || -> Result<_> {
-            let job = self.store.load(&req.job_id)?;
-            Ok(job.run(&run_id).and_then(|r| r.claude.clone()))
+            job.active_run_id.unwrap_or_default()
         };
+        // Settled now: a worker that has not started Claude yet sees `cancelling` and never will.
+        // Without its living leader nothing proves that a group is still ours, so it is left alone.
+        let job = self.store.load(&req.job_id)?;
+        let claude = job.run(&run_id).and_then(|r| r.claude.clone()).filter(|c| c.is_alive());
         let stopped = || -> Result<bool> {
             let job = self.refresh(&req.job_id)?;
-            Ok(!job.status.is_active() && !claude()?.is_some_and(|c| c.group_is_ours()))
+            let done = job.run(&run_id).is_none_or(|r| r.outcome.is_some());
+            Ok(done && !claude.as_ref().is_some_and(|c| c.group_exists()))
         };
         let wait = |limit: Duration| -> Result<bool> {
             let started = Instant::now();
@@ -659,13 +686,13 @@ impl Service {
             }
             stopped()
         };
-        if let Some(c) = claude()? {
+        if let Some(c) = &claude {
             c.signal_group(Signal::SIGTERM)?;
         }
         let mut forced = false;
         if !wait(CANCEL_GRACE)? {
             forced = true;
-            if let Some(c) = claude()? {
+            if let Some(c) = claude.as_ref().filter(|c| c.group_exists()) {
                 c.signal_group(Signal::SIGKILL)?;
             }
             if !wait(CANCEL_GRACE)? {
@@ -677,7 +704,7 @@ impl Service {
         Ok(compact(json!({
             "job_id": job.job_id,
             "run_id": run_id,
-            "status": job.status,
+            "status": job.run(&run_id).and_then(|r| r.outcome),
             "killed": forced.then_some(true),
             "session_id": job.session_id,
             "worktree_path": job.worktree_path,
@@ -685,6 +712,7 @@ impl Service {
     }
 
     pub fn cleanup(&self, req: Cleanup) -> Result<Value> {
+        let _index = self.store.lock_index()?;
         self.refresh(&req.job_id)?;
         let _guard = self.store.lock_job(&req.job_id)?;
         let mut job = self.store.load(&req.job_id)?;
@@ -698,6 +726,18 @@ impl Service {
             return Err(Error::new("not_owned", message));
         }
         let worktree = self.owned_worktree(&job)?;
+        let tip = branch.as_ref().and_then(|b| git::branch_tip(&job.repo_path, b));
+        if job.status == Status::Cleaned
+            && req.delete_branch
+            && tip.is_some()
+            && tip != job.branch_tip
+        {
+            let message = "the branch changed after the job was cleaned up, so it is not deleted";
+            return Err(Error::new("not_owned", message));
+        }
+        if let Some(path) = &worktree {
+            self.check_unused(&job.job_id, path)?;
+        }
         // All checks come before the first deletion.
         if !req.force {
             if let Some(path) = &worktree {
@@ -725,9 +765,16 @@ impl Service {
         }
         if let Some(path) = &worktree {
             git::remove_worktree(&job.repo_path, path, req.force)?;
+        } else if job.owns_worktree && job.status != Status::Cleaned {
+            // Removed by hand: git still lists it and would refuse to delete the branch.
+            let path = self.store.worktree_dir(&job.job_id)?;
+            let _ = git::remove_worktree(&job.repo_path, &path, true);
         }
         if let (true, Some(branch)) = (req.delete_branch, &branch) {
             git::delete_branch(&job.repo_path, branch)?;
+            job.owns_branch = false;
+        } else if job.status != Status::Cleaned {
+            job.branch_tip = tip;
         }
         if job.status != Status::Cleaned {
             job.set_status(Status::Cleaned)?;
@@ -741,6 +788,30 @@ impl Service {
             "deleted_branch": branch.clone().filter(|_| req.delete_branch),
             "kept_branch": branch.filter(|_| !req.delete_branch),
         })))
+    }
+
+    /// Refuses while anybody else works inside the worktree: another job or an open session.
+    fn check_unused(&self, job_id: &str, worktree: &Path) -> Result<()> {
+        let in_use = |who: String| {
+            let message = format!("{who} is using this worktree; stop it first");
+            Err(Error::new("worktree_in_use", message))
+        };
+        for job in self.store.all()? {
+            if job.job_id != job_id && job.worktree_path.starts_with(worktree) {
+                let job = self.refresh(&job.job_id)?;
+                if job.status.is_active() {
+                    return in_use(format!("job {}", job.job_id));
+                }
+            }
+        }
+        let snapshot = Snapshot::take(&self.config);
+        let inside = |s: &&sessions::Live| {
+            s.is_live() && s.cwd.as_ref().is_some_and(|cwd| cwd.starts_with(worktree))
+        };
+        match snapshot.sessions.iter().find(inside) {
+            Some(s) => in_use(format!("session {}", s.session_id.as_deref().unwrap_or("(no id)"))),
+            None => Ok(()),
+        }
     }
 
     /// The worktree this job may delete, if it is still there. The path is derived from the job id
@@ -853,15 +924,8 @@ impl Service {
         let mut more = false;
 
         let mut add = |id: &str, observation: Observation| {
-            // During its first run a job does not know its session id yet, but its worktree is its own.
-            let mine = |j: &&Job| match j.session_id.as_deref() {
-                Some(session) => session == id && j.status != Status::Cleaned,
-                None => {
-                    j.status.is_active()
-                        && j.owns_worktree
-                        && observation.working_directory.as_ref() == Some(&j.worktree_path)
-                }
-            };
+            let mine =
+                |j: &&Job| j.session_id.as_deref() == Some(id) && j.status != Status::Cleaned;
             let job = jobs.iter().find(mine);
             let dir = observation.working_directory.as_deref();
             let in_repo = repo.as_ref().is_none_or(|r| {
@@ -1008,8 +1072,9 @@ impl Service {
             repo_path: repo.to_owned(),
             worktree_path: dir.to_owned(),
             owns_worktree: false,
-            branch_name: o.branch.clone(),
+            branch_name: o.branch.clone().filter(|b| !b.starts_with('-')),
             owns_branch: false,
+            branch_tip: None,
             base_commit: None,
             session_id: Some(o.session_id.clone()),
             session_lineage: vec![],
@@ -1083,6 +1148,12 @@ impl Service {
         if can_run {
             self.check_resumable(&job)?;
         }
+        let waiting = job.messages.iter().filter(|m| m.run_id.is_none());
+        let queued: usize = waiting.map(|m| m.prompt.len() + 2).sum();
+        if known.is_none() && queued + req.prompt.len() > claude::MAX_PROMPT_BYTES {
+            let message = "the waiting messages would together be too long for one prompt";
+            return Err(Error::new("queue_full", message));
+        }
         let message_id = match known {
             Some(m) => m.message_id,
             None => {
@@ -1100,17 +1171,11 @@ impl Service {
         };
         self.store.save(&job)?;
         if can_run {
-            // Older queued messages go first, in the same run.
-            let waiting: Vec<_> =
-                job.messages.iter().filter(|m| m.run_id.is_none()).cloned().collect();
-            let prompts: Vec<_> = waiting.iter().map(|m| m.prompt.as_str()).collect();
+            // Older waiting messages go first, in the same run.
+            let waiting = job.messages.iter().filter(|m| m.run_id.is_none());
+            let prompts: Vec<_> = waiting.map(|m| m.prompt.as_str()).collect();
             let prompt = prompts.join("\n\n");
-            claude::validate_prompt(&prompt)?;
-            let run_id = self.launch(&mut job, prompt, None, None)?;
-            for m in job.messages.iter_mut().filter(|m| m.run_id.is_none()) {
-                m.run_id = Some(run_id.clone());
-            }
-            self.store.save(&job)?;
+            self.launch(&mut job, prompt, None, None, true)?;
         }
         let message = job.messages.iter().find(|m| m.message_id == message_id);
         let message = message.ok_or_else(|| Error::new("corrupt_state", "the message is gone"))?;

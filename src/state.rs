@@ -30,6 +30,16 @@ pub fn new_id() -> String {
     format!("{}-{:06x}", Utc::now().format("%Y%m%d-%H%M%S"), random & 0xff_ffff)
 }
 
+/// A random (version 4) UUID, the form Claude Code requires for a session id.
+pub fn new_uuid() -> Result<String> {
+    let mut b = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut b)?;
+    b[6] = b[6] & 0x0f | 0x40;
+    b[8] = b[8] & 0x3f | 0x80;
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    Ok([&hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]].join("-"))
+}
+
 /// IDs become path components and command arguments, so only a safe alphabet is accepted.
 pub fn check_id(kind: &str, id: &str) -> Result<()> {
     let safe = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
@@ -151,7 +161,41 @@ impl Store {
                 value["schema_version"]
             )));
         }
-        serde_json::from_value(value).map_err(|e| corrupt(e.to_string()))
+        let job: Job = serde_json::from_value(value).map_err(|e| corrupt(e.to_string()))?;
+        self.check(job_id, &job).map_err(|e| corrupt(e.message))?;
+        Ok(job)
+    }
+
+    /// Values from the record become paths and command arguments, so a damaged, copied or edited
+    /// record has to pass the same checks as a caller's input.
+    fn check(&self, job_id: &str, job: &Job) -> Result<()> {
+        if job.job_id != job_id {
+            return Err(invalid(format!("it belongs to job {:?}", job.job_id)));
+        }
+        let hex = |c: &String| c.len() >= 40 && c.chars().all(|c| c.is_ascii_hexdigit());
+        if !job.base_commit.iter().chain(&job.branch_tip).all(hex) {
+            return Err(invalid("a commit id is not valid"));
+        }
+        if job.branch_name.as_ref().is_some_and(|b| b.starts_with('-')) {
+            return Err(invalid("branch_name is not valid"));
+        }
+        job.runtime.validate()?;
+        if let Some(id) = &job.session_id {
+            check_id("session_id", id)?;
+        }
+        for run in &job.runs {
+            check_id("run_id", &run.run_id)?;
+            if let Some(id) = &run.resumed_session_id {
+                check_id("session_id", id)?;
+            }
+            let dir = self.job_dir(job_id)?.join("runs").join(&run.run_id);
+            if run.stdout_path != dir.join("stdout.log")
+                || run.stderr_path != dir.join("stderr.log")
+            {
+                return Err(invalid("a log path leads elsewhere"));
+            }
+        }
+        Ok(())
     }
 
     /// Atomic: readers see the old file or the new one, never a part. Callers hold `lock_job`.
@@ -270,6 +314,39 @@ mod tests {
             assert_eq!(store.load(&id).unwrap_err().code, "corrupt_state");
         }
         assert_eq!(store.all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_tampered_record_is_refused() {
+        let (_dir, store) = store();
+        let mut job = sample::job();
+        job.job_id = store.create_job_dir().unwrap();
+        store.save(&job).unwrap();
+        store.load(&job.job_id).unwrap();
+        let path = store.job_dir(&job.job_id).unwrap().join("meta.json");
+        let good: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let run = serde_json::to_value(sample::run("r1")).unwrap();
+        for (key, value) in [
+            ("job_id", serde_json::json!("another-job")),
+            ("base_commit", serde_json::json!("--output=/tmp/x")),
+            ("branch_name", serde_json::json!("-D")),
+            ("session_id", serde_json::json!("--fork-session")),
+            ("runs", serde_json::json!([run])),
+            ("runtime", serde_json::json!({"permission_mode": "plan", "model": "--x"})),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            fs::write(&path, bad.to_string()).unwrap();
+            assert_eq!(store.load(&job.job_id).unwrap_err().code, "corrupt_state", "{key}");
+        }
+    }
+
+    #[test]
+    fn uuids_have_the_right_form() {
+        let id = new_uuid().unwrap();
+        assert_eq!(id.split('-').map(str::len).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+        assert_eq!(&id[14..15], "4");
+        assert_ne!(id, new_uuid().unwrap());
     }
 
     #[test]

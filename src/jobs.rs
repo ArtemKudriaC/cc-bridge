@@ -144,6 +144,9 @@ pub struct Job {
     pub owns_worktree: bool,
     pub branch_name: Option<String>,
     pub owns_branch: bool,
+    /// Where our branch stood when the job was cleaned up. If it moved since, it is not ours.
+    #[serde(default)]
+    pub branch_tip: Option<String>,
     pub base_commit: Option<String>,
     pub session_id: Option<String>,
     /// Earlier session ids, oldest first, if Claude ever changed the id on resume.
@@ -311,6 +314,7 @@ pub mod tests {
             owns_worktree: true,
             branch_name: Some("cc/j1".into()),
             owns_branch: true,
+            branch_tip: None,
             base_commit: None,
             session_id: None,
             session_lineage: vec![],

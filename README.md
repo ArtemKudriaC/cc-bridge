@@ -144,7 +144,7 @@ restart of the client.
 ```
 
 The worker and Claude each hold a file lock while they live. The kernel releases it when they die, so a
-crash is noticed without a daemon. A process gets a signal only if its PID and start time both match.
+crash is noticed without a daemon. Before the first signal, PID and start time must both match the record.
 
 ```
 starting -> running -> succeeded | failed
@@ -165,9 +165,10 @@ Set them for the server and for your shell alike, or the two will see different 
 - Cancelling reaches the job's process group. A program that moved to a group of its own survives.
 - If the worker itself is killed, Claude finishes and its output is kept, but the job counts as failed
   because the exit code is unknown.
-- The first run reports its session id only at the end. A job cancelled before that cannot be resumed.
+- A job cancelled before Claude saved anything has no session to resume.
 - `total_cost_usd` is Claude Code's estimate and covers the whole conversation after a resume.
-- A new worktree has no ignored files such as `.env` or `node_modules`.
+- A new worktree has no ignored files such as `.env` or `node_modules`. Ignored files created there later
+  are deleted by `cleanup_task` without a warning.
 - The transcript format of Claude Code is internal. If it changes, titles and previews may go missing;
   the decision whether a session is free does not depend on them.
 - Built and used on macOS on Apple silicon. On Linux only the automated tests run.

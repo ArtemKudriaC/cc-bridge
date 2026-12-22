@@ -8,9 +8,10 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use crate::claude::{self, ClaudeResult};
+use crate::claude::{self, ClaudeResult, Session};
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::git;
 use crate::jobs::{Exit, Job, Run, Status};
 use crate::process::ProcessIdentity;
 use crate::state::{self, Store};
@@ -85,27 +86,29 @@ pub fn run(config: &Config, job_id: &str, run_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn start_claude(
-    config: &Config,
-    store: &Store,
-    job: &Job,
-    run: &Run,
-) -> Result<(Child, Option<File>)> {
+fn start_claude(config: &Config, store: &Store, job: &Job, run: &Run) -> Result<(Child, File)> {
     if !job.worktree_path.is_dir() {
         let message = format!("{} does not exist any more", job.worktree_path.display());
         return Err(Error::new("directory_missing", message));
     }
-    let session_lock = match &run.resumed_session_id {
-        Some(id) => Some(state::lock(&store.session_lock(id)?, Duration::from_secs(2))?),
-        None => None,
+    let Some(session_id) = &job.session_id else {
+        return Err(Error::new("no_session", "the job has no session id"));
     };
+    let session_lock = state::lock(&store.session_lock(session_id)?, Duration::from_secs(2))?;
     let stdout = state::private_file(&run.stdout_path)?;
     // Claude inherits this lock with its stdout: it proves that Claude lives, worker or not.
     stdout.lock()?;
     let stderr = state::private_file(&run.stderr_path)?;
-    let resume = run.resumed_session_id.as_deref();
-    let child = Command::new(&config.claude_bin)
-        .args(claude::args(&job.runtime, resume, run.max_turns, &run.prompt))
+    let session = match &run.resumed_session_id {
+        Some(id) => Session::Resume(id),
+        None => Session::New(session_id),
+    };
+    let mut command = Command::new(&config.claude_bin);
+    for name in git::HOOK_VARIABLES {
+        command.env_remove(name);
+    }
+    let child = command
+        .args(claude::args(&job.runtime, session, run.max_turns, &run.prompt))
         .current_dir(&job.worktree_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
