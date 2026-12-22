@@ -41,6 +41,12 @@ You plan, delegate, review and decide. Do not edit project files yourself.
 
 - `discover_sessions` shows Claude Code sessions opened in a terminal or in Claude Desktop, and
   `get_session_status` shows what one is doing.
-- An open session cannot be steered from here. `adopt_session` answers `handoff_required` with steps:
-  pass those to the user and wait. Never close somebody's session yourself.
-- After the handoff, `adopt_session` and then `resume_task` continue it with its full history.
+- To pass an instruction to an open session, call `send_to_session` with its `session_id`, the message
+  and a new `idempotency_key`. Write what to do, what to leave as it is, and why. If more than one
+  session fits the user's words, ask which one is meant.
+- Report the `status` you got. `queued` and `delivered` are not success: repeat the same call to wait
+  for the answer. On `completed`, read `response`, because the session may have declined. If it did,
+  tell the user; do not rephrase and push.
+- To take a session over instead, call `adopt_session`. It answers `handoff_required` with steps while
+  the session is open: pass those to the user and wait. Never close somebody's session yourself.
+  Afterwards `resume_task` continues it with its full history.

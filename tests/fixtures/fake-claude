@@ -4,6 +4,7 @@ case "$1" in
   --version) echo "0.0.0 (fake)"; exit 0 ;;
   agents) if [ -f "$FAKE_AGENTS" ]; then cat "$FAKE_AGENTS"; else echo '[]'; fi; exit 0 ;;
 esac
+case " $* " in *" --tools "*) exec python3 "${0%/*}/fake-relay.py" "$@" ;; esac
 session="fake-session-$$"
 case "$1" in --resume | --session-id) session="$2" ;; esac
 for prompt; do :; done

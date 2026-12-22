@@ -15,6 +15,7 @@ use crate::error::{Error, Result, invalid};
 use crate::jobs::{
     Delivery, Exit, Idempotency, Job, Message, Ownership, Run, SCHEMA_VERSION, Source, Status,
 };
+use crate::relay::{self, Sent, State};
 use crate::sessions::{self, Observation, Snapshot, redact};
 use crate::state::{self, Store};
 use crate::{git, process, worker};
@@ -34,6 +35,10 @@ fn default_mode() -> String {
 }
 fn default_chars() -> usize {
     8000
+}
+/// Below the 60 s after which Codex gives up on a tool call by default.
+pub fn default_timeout() -> u64 {
+    45
 }
 fn default_limit() -> usize {
     20
@@ -130,6 +135,8 @@ pub struct Discover {
     pub source_filter: Option<Source>,
     #[serde(default)]
     pub include_inactive: bool,
+    #[serde(default)]
+    pub verify_reachable: bool,
     #[serde(default = "default_limit")]
     pub limit: usize,
 }
@@ -150,9 +157,10 @@ pub struct Adopt {
     pub working_directory: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {
+    #[default]
     Immediate,
     AfterHandoff,
 }
@@ -161,8 +169,13 @@ pub enum DeliveryMode {
 #[serde(deny_unknown_fields)]
 pub struct Send {
     pub session_id: String,
-    pub prompt: String,
+    /// `prompt` was its name before 0.2.
+    #[serde(alias = "prompt")]
+    pub message: String,
+    #[serde(default)]
     pub delivery_mode: DeliveryMode,
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: u64,
     pub idempotency_key: Option<String>,
 }
 
@@ -879,17 +892,35 @@ impl Service {
 
     // ---- sessions started elsewhere ----
 
-    fn describe(&self, o: &Observation, job: Option<&Job>) -> Value {
+    fn describe(&self, o: &Observation, job: Option<&Job>, snapshot: &Snapshot) -> Value {
         let mut limitations: Vec<&str> = vec![];
         let ours = job.filter(|j| j.ownership != Ownership::External);
         let running = ours.is_some_and(|j| j.status.is_active());
         if running || !o.ended() {
-            limitations.push("no documented way to message a running session from outside");
+            limitations.push(match running {
+                true => "a running task of cc-bridge takes messages after its current run",
+                false => "the open session decides itself whether it follows a message",
+            });
         }
         if ours.is_none() && !o.ended() {
             limitations.push("must be closed where it is open before adopt_session");
         }
         let mut capabilities = vec!["monitor"];
+        let live = snapshot.find(&o.session_id).filter(|s| s.is_live() && !running);
+        let address = live.map(|live| relay::address(live, &snapshot.sessions));
+        let mut problem = None;
+        match &address {
+            Some(Ok(_)) => capabilities.push("message"),
+            Some(Err(e)) => problem = Some(e.message.clone()),
+            None => {}
+        }
+        let mut found_in = vec![];
+        if live.is_some() || running {
+            found_in.push("claude_agents");
+        }
+        if o.transcript.is_some() {
+            found_in.push("transcript");
+        }
         if ours.is_none() && o.ended() {
             capabilities.push("adopt");
         }
@@ -908,6 +939,13 @@ impl Service {
         value["job_status"] = json!(job.map(|j| j.status));
         value["capabilities"] = json!(capabilities);
         value["limitations"] = json!(limitations);
+        // Only a relay can prove it; discover_sessions does that on request.
+        value["reachable"] = match (&address, &problem) {
+            (_, Some(_)) | (None, _) => json!(false),
+            _ => json!("not_verified"),
+        };
+        value["unreachable_because"] = json!(problem);
+        value["discovery_source"] = json!(found_in);
         compact(value)
     }
 
@@ -933,7 +971,7 @@ impl Service {
             });
             if in_repo && req.source_filter.is_none_or(|s| s == observation.source) {
                 match rows.len() < limit {
-                    true => rows.push(self.describe(&observation, job)),
+                    true => rows.push(self.describe(&observation, job, &snapshot)),
                     false => more = true,
                 }
             }
@@ -976,6 +1014,10 @@ impl Service {
                 }
             }
         }
+        let relay_problem = match req.verify_reachable {
+            true => self.verify(&mut rows, &snapshot).err().map(|e| e.message),
+            false => None,
+        };
         let running: Vec<_> = jobs
             .iter()
             .filter(|j| j.status.is_active() && repo.as_ref().is_none_or(|r| *r == j.repo_path))
@@ -987,10 +1029,37 @@ impl Service {
             "running_jobs": running,
             "more_available": more.then_some(true),
             "blind_spot": snapshot.blind,
+            "relay_problem": relay_problem,
             "not_covered": "cloud sessions, other users and other machines",
         }));
         value["sessions"] = json!(rows);
         Ok(value)
+    }
+
+    /// Asks a relay which of the open sessions it can message, and marks the rows.
+    fn verify(&self, rows: &mut [Value], snapshot: &Snapshot) -> Result<()> {
+        if rows.iter().all(|r| r["reachable"] != "not_verified") {
+            return Ok(());
+        }
+        let names = relay::reachable_names(&self.config, &self.store)?;
+        for row in rows.iter_mut().filter(|r| r["reachable"] == "not_verified") {
+            let live = row["session_id"].as_str().and_then(|id| snapshot.find(id));
+            let Some(name) = live.and_then(|s| s.name.as_deref()) else { continue };
+            // The relay may also see sessions of other machines, with the same name.
+            let count = names.iter().filter(|n| relay::same_name(n, name)).count();
+            row["reachable"] = json!(count == 1);
+            if count == 0 {
+                row["unreachable_because"] = json!("the relay does not see this session");
+                continue;
+            }
+            if count > 1 {
+                row["unreachable_because"] = json!("the relay sees several sessions of this name");
+            }
+            if let Some(found_in) = row["discovery_source"].as_array_mut() {
+                found_in.push(json!("relay"));
+            }
+        }
+        Ok(())
     }
 
     pub fn session_status(&self, req: SessionStatus) -> Result<Value> {
@@ -999,7 +1068,19 @@ impl Service {
         let until = job.as_ref().and_then(|j| j.runs.last()?.finished_at);
         let snapshot = Snapshot::take(&self.config);
         let o = sessions::observe(&self.config, &snapshot, &req.session_id, until)?;
-        let mut value = self.describe(&o, job.as_ref());
+        let mut value = self.describe(&o, job.as_ref(), &snapshot);
+        let mut messages = vec![];
+        match self.store.sent_to(&req.session_id) {
+            Ok(sent) => {
+                for sent in sent.iter().take(5) {
+                    messages.push(live_receipt(sent.look(&self.store)?));
+                }
+            }
+            Err(e) => value["messages_problem"] = json!(e.message),
+        }
+        if !messages.is_empty() {
+            value["messages"] = json!(messages);
+        }
         if req.include_summary {
             value["summary"] = compact(o.summary());
         }
@@ -1092,7 +1173,7 @@ impl Service {
     }
 
     pub fn send(&self, req: Send) -> Result<Value> {
-        claude::validate_prompt(&req.prompt)?;
+        claude::validate_prompt(&req.message)?;
         check_key(req.idempotency_key.as_ref())?;
         if req.session_id.starts_with("session_") || req.session_id.starts_with("cse_") {
             return Ok(json!({
@@ -1101,6 +1182,12 @@ impl Service {
                 "reason": "cc-bridge does not handle cloud sessions; Claude Code documents `claude -p \"<message>\" --cloud <session-id>` for them",
             }));
         }
+        state::check_id("session_id", &req.session_id)?;
+        // Kept until the message is in the queue, so that a parallel call cannot send it live.
+        let _sends = match self.send_live(&req)? {
+            Route::Answered(answer) => return Ok(answer),
+            Route::Queue(guard) => guard,
+        };
         let _index = self.store.lock_index()?;
         let existing = self.job_for_session(&req.session_id)?;
         if let Some(job) = &existing {
@@ -1129,11 +1216,11 @@ impl Service {
 
         let same = |m: &Message| match &req.idempotency_key {
             Some(_) => m.idempotency_key == req.idempotency_key,
-            None => m.run_id.is_none() && m.prompt == req.prompt,
+            None => m.run_id.is_none() && m.prompt == req.message,
         };
         let known = job.messages.iter().find(|m| same(m)).cloned();
         if let Some(m) = &known {
-            if m.prompt != req.prompt {
+            if m.prompt != req.message {
                 let key = m.idempotency_key.as_deref().unwrap_or_default();
                 return Err(conflict(key, &job.job_id));
             }
@@ -1150,7 +1237,7 @@ impl Service {
         }
         let waiting = job.messages.iter().filter(|m| m.run_id.is_none());
         let queued: usize = waiting.map(|m| m.prompt.len() + 2).sum();
-        if known.is_none() && queued + req.prompt.len() > claude::MAX_PROMPT_BYTES {
+        if known.is_none() && queued + req.message.len() > claude::MAX_PROMPT_BYTES {
             let message = "the waiting messages would together be too long for one prompt";
             return Err(Error::new("queue_full", message));
         }
@@ -1160,7 +1247,7 @@ impl Service {
                 let message = Message {
                     message_id: state::new_id(),
                     idempotency_key: req.idempotency_key,
-                    prompt: req.prompt,
+                    prompt: req.message,
                     created_at: Utc::now(),
                     run_id: None,
                 };
@@ -1180,6 +1267,82 @@ impl Service {
         let message = job.messages.iter().find(|m| m.message_id == message_id);
         let message = message.ok_or_else(|| Error::new("corrupt_state", "the message is gone"))?;
         Ok(receipt(&job, message, observation.as_ref()))
+    }
+
+    /// Delivers to a session that is open elsewhere.
+    fn send_live(&self, req: &Send) -> Result<Route> {
+        let timeout = Duration::from_secs(req.timeout_seconds.clamp(1, 600));
+        let later = req.delivery_mode == DeliveryMode::AfterHandoff;
+        let guard = self.store.lock_sends()?;
+        let sent = self.store.all_sent()?;
+        let known = match &req.idempotency_key {
+            Some(key) => sent.iter().find(|s| s.idempotency_key.as_ref() == Some(key)),
+            // Without a key, the same text is a repetition for as long as its fate is open.
+            None => sent
+                .iter()
+                .find(|s| s.session_id == req.session_id && s.message == req.message)
+                .filter(|s| s.look(&self.store).is_ok_and(|(state, _)| state != State::Completed)),
+        };
+        if let Some(known) = known {
+            if known.session_id != req.session_id || known.message != req.message {
+                let key = known.idempotency_key.as_deref().unwrap_or_default();
+                let message =
+                    format!("idempotency_key {key:?} was already used for another message");
+                let details = json!({"send_id": known.send_id});
+                return Err(Error::new("idempotency_conflict", message).with(details));
+            }
+            // Only a message that certainly did not arrive may be tried again.
+            let again = match known.look(&self.store)?.0 {
+                State::NotSent => true,
+                State::Refused => req.idempotency_key.is_none() || later,
+                _ => false,
+            };
+            if !again {
+                drop(guard);
+                return known
+                    .wait(&self.store, timeout)
+                    .map(|seen| Route::Answered(live_receipt(seen)));
+            }
+        }
+        let job = self.job_for_session(&req.session_id)?;
+        let waiting = |j: &Job| {
+            let mut keys = j.messages.iter().map(|m| &m.idempotency_key);
+            req.idempotency_key.is_some() && keys.any(|k| *k == req.idempotency_key)
+        };
+        if later || job.as_ref().is_some_and(waiting) {
+            return Ok(Route::Queue(guard));
+        }
+        if job.is_some_and(|j| self.refresh(&j.job_id).is_ok_and(|j| j.status.is_active())) {
+            return Ok(Route::Queue(guard));
+        }
+        let snapshot = Snapshot::take(&self.config);
+        let Some(live) = snapshot.find(&req.session_id).filter(|s| s.is_live()) else {
+            return Ok(Route::Queue(guard));
+        };
+        let target_name = match relay::address(live, &snapshot.sessions) {
+            Ok(name) => name.to_owned(),
+            Err(e) if e.code == "unreachable" => return Ok(Route::Queue(guard)),
+            Err(e) => return Err(e),
+        };
+        let Some(transcript) = sessions::find_transcript(&self.config, &req.session_id)? else {
+            let message = "the session has saved nothing yet, so a delivery could not be confirmed";
+            return Err(Error::new("unreachable", message));
+        };
+        relay::check_allowed(&self.config)?;
+        let sent = Sent {
+            send_id: state::new_id(),
+            idempotency_key: req.idempotency_key.clone(),
+            session_id: req.session_id.clone(),
+            target_name,
+            message: req.message.clone(),
+            created_at: Utc::now(),
+            offset: fs::metadata(&transcript)?.len(),
+            transcript,
+        };
+        self.store.save_sent(&sent)?;
+        sent.launch(&self.store)?;
+        drop(guard);
+        sent.wait(&self.store, timeout).map(|seen| Route::Answered(live_receipt(seen)))
     }
 
     // ---- diagnosis ----
@@ -1244,6 +1407,37 @@ fn session_directory(o: &Observation, repo: &Path, wanted: Option<&Path>) -> Res
     Ok(dir)
 }
 
+enum Route {
+    Answered(Value),
+    /// The message is a matter for the queue of a job; the lock on sending goes with it.
+    Queue(File),
+}
+
+/// `status` says only what was observed. `timed_out` means that nothing is known.
+fn live_receipt((state, mut details): (State, Value)) -> Value {
+    let (status, next_step) = match state {
+        State::Sending | State::Uncertain => (
+            "timed_out",
+            Some("look at get_session_status later; cc-bridge never sends this message again"),
+        ),
+        State::NotSent => ("unsupported", Some("nothing was sent; the same call may be repeated")),
+        State::Queued | State::Delivered => (
+            if state == State::Queued { "queued" } else { "delivered" },
+            Some("repeat the same call to wait for the answer; the message is never sent twice"),
+        ),
+        State::Completed => ("completed", None),
+        State::Held => ("held", Some("ask the user to allow the message in that session")),
+        State::Refused => ("refused", None),
+        State::Blocked => (
+            "timed_out",
+            Some("look at get_session_status later; if it never arrives, let the user decide"),
+        ),
+    };
+    details["status"] = json!(status);
+    details["next_step"] = json!(next_step);
+    compact(details)
+}
+
 fn cannot_deliver_now(o: Option<&Observation>) -> Value {
     match o {
         Some(o) if o.ended() => json!({
@@ -1255,7 +1449,7 @@ fn cannot_deliver_now(o: Option<&Observation>) -> Value {
         o => json!({
             "status": "unsupported",
             "code": "unsupported_capability",
-            "reason": "Claude Code has no documented way to message a running session from another program",
+            "reason": "the session is busy with a task of cc-bridge, or Claude Code lists no name to deliver to",
             "observed_status": o.map(|o| o.observed_status),
             "alternative": "delivery_mode=after_handoff keeps the message until the session is free",
         }),

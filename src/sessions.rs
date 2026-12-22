@@ -24,7 +24,7 @@ use crate::state;
 const QUIET: Duration = Duration::from_secs(30);
 
 /// One entry of `claude agents --json`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Live {
     pub id: Option<String>,

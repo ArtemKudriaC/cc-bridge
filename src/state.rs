@@ -18,6 +18,7 @@ use chrono::Utc;
 
 use crate::error::{Error, Result, invalid};
 use crate::jobs::{Job, SCHEMA_VERSION};
+use crate::relay::Sent;
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -88,7 +89,7 @@ pub fn is_locked(path: &Path) -> bool {
 
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
-        for dir in ["jobs", "worktrees", "sessions"] {
+        for dir in ["jobs", "worktrees", "sessions", "sends"] {
             private_dir(&root.join(dir))?;
         }
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
@@ -113,6 +114,56 @@ impl Store {
         check_id("session_id", session_id)?;
         let dir = self.root.join("sessions");
         Ok(dir.join(format!("{session_id}.lock")))
+    }
+
+    pub fn send_dir(&self, send_id: &str) -> Result<PathBuf> {
+        check_id("send_id", send_id)?;
+        Ok(self.root.join("sends").join(send_id))
+    }
+
+    /// Guards the decision whether a message still has to be sent.
+    pub fn lock_sends(&self) -> Result<File> {
+        lock(&self.root.join("sends.lock"), Duration::from_secs(60))
+    }
+
+    pub fn save_sent(&self, sent: &Sent) -> Result<()> {
+        let dir = self.send_dir(&sent.send_id)?;
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        write_atomic(&dir.join("send.json"), &serde_json::to_vec_pretty(sent)?)
+    }
+
+    /// The messages sent to a session, newest first. ponytail: reads every record; prune old ones
+    /// when there are thousands.
+    pub fn sent_to(&self, session_id: &str) -> Result<Vec<Sent>> {
+        let mut found: Vec<Sent> = self.all_sent()?;
+        found.retain(|s| s.session_id == session_id);
+        Ok(found)
+    }
+
+    pub fn all_sent(&self) -> Result<Vec<Sent>> {
+        let mut found = vec![];
+        for entry in fs::read_dir(self.root.join("sends"))? {
+            let entry = entry?;
+            let path = entry.path().join("send.json");
+            // Skipping a broken record could send its message a second time.
+            let broken = |why: String| {
+                let message = format!("{} cannot be read: {why}", path.display());
+                Error::new("corrupt_state", message)
+            };
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                // A crash before the record was complete, and so before anything was sent.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(broken(e.to_string())),
+            };
+            let sent: Sent = serde_json::from_slice(&bytes).map_err(|e| broken(e.to_string()))?;
+            if entry.file_name() != *sent.send_id {
+                return Err(broken("it belongs to another message".into()));
+            }
+            found.push(sent);
+        }
+        found.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+        Ok(found)
     }
 
     pub fn create_job_dir(&self) -> Result<String> {
@@ -201,13 +252,7 @@ impl Store {
     /// Atomic: readers see the old file or the new one, never a part. Callers hold `lock_job`.
     pub fn save(&self, job: &Job) -> Result<()> {
         let dir = self.job_dir(&job.job_id)?;
-        let tmp = dir.join("meta.json.tmp");
-        let mut file =
-            OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(job)?)?;
-        file.sync_all()?;
-        fs::rename(&tmp, dir.join("meta.json"))?;
-        Ok(())
+        write_atomic(&dir.join("meta.json"), &serde_json::to_vec_pretty(job)?)
     }
 
     /// Every readable job, newest first. Broken records are reported on stderr and skipped.
@@ -228,6 +273,17 @@ impl Store {
         jobs.sort_by_key(|j| std::cmp::Reverse(j.updated_at));
         Ok(jobs)
     }
+}
+
+/// Readers see the old file or the new one, never a part.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file =
+        OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Reads up to `max` bytes from `offset`. Returns the bytes and the file size.

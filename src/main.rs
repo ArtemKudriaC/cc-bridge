@@ -6,6 +6,7 @@ mod git;
 mod jobs;
 mod mcp;
 mod process;
+mod relay;
 mod service;
 mod sessions;
 mod state;
