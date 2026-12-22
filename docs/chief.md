@@ -52,7 +52,7 @@ Jobs do not depend on the phone, on Chief or on Codex: once dispatched they run 
 
 ## What was checked
 
-On 2026-12-22 a request to Chief started a job on the Mac. Claude wrote the code in its own worktree and 16
+On 2026-12-22 a request to Chief from the ChatGPT app on an iPhone started a job on the Mac. Claude wrote the code in its own worktree and 16
 tests passed. Chief then sent a follow-up to the same session, which still knew a marker given only in
 conversation. Nothing was committed or merged.
 
